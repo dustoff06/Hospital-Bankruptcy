@@ -1,0 +1,2728 @@
+---
+title: "Bankruptcy Final"
+author: "Sith"
+date: "12/11/2023"
+output:
+  html_document:
+    theme: cerulean
+    toc: yes
+    toc_float: yes
+  pdf_document:
+    toc: yes
+  word_document:
+    toc: yes
+---
+
+# Remove Packages / Clear Memory
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# Remove Packages
+lapply(names(sessionInfo()$otherPkgs), function(pkgs)
+  detach(paste0('package:', pkgs), character.only = T, unload = T, force = T))
+# Take out the trash
+gc()
+
+```
+
+# Load 
+
+## Load R Libraries
+
+```{r libraries}
+
+######Libraries#############################
+suppressWarnings({
+require(Amelia)      
+require(car)         
+require(caret)
+require(corrplot)
+require(dplyr)     
+require(formattable)
+require(ggplot2)     
+require(ggcorrplot)  
+require(glmnet)
+require(grid)        
+require(gridExtra)  
+require(Hmisc)
+require(kableExtra)
+require(kernlab)
+require(knitr)
+require(leaflet)
+require(imbalance)
+require(neuralnet)
+require(pROC)
+require(PRROC)
+require(psych)       
+require(raster) 
+require(ResourceSelection)
+require(rpart)
+require(rpart.plot)
+require(sp)         
+require(tidyverse)   
+  
+
+})    
+############################################
+
+```
+
+## Load Flat Files
+
+```{r}
+
+# Read everything as character first
+bankrupt0 <- read.csv('C:/Users/lfult/OneDrive - bc.edu/Bankruptcy Study/bankruptfinal9242025.csv', 
+                      stringsAsFactors = FALSE, 
+                      colClasses = "character",
+                      na.strings = c("", "NA", "#N/A", "#DIV/0!", "#NUM!", "#VALUE!", "#REF!", "!"))
+
+# variables to drop explicitly by name
+drop_vars <- c(
+  # first 7 identifying columns
+  "HospID.Year", "NewIndex", "HospID", "City", "State", "GeoCode",
+  
+  # any Year-prefixed variables
+  grep("^Year", colnames(bankrupt0), value = TRUE),
+  
+  # raw (non-lagged, non-delta) financial ratios
+  "AR_by_OpIncome", "FB_Plus_OpInc_ByFB", "PercentMedicaidDays",
+  "PercentMedicareDays", "CurrentRatio", "Debt2Equity",
+  "DaysSalesOutstanding", "LaborCompRatio", "OpProfitMargin",
+  "DaysCashOnHand", "BedUtil", "AdjPxDays", "Alt1Ohls3",
+  "AltmanX2", "AltmanX3", "AltmanX4",
+  "OhlsonX1", "OhlsonX2", "OhlsonX4", "OhlsonX6",
+  "OhlsonX7", "OhlsonX9", "OhlsonX5", "OhlsonX8","HC1","HC2", "HC4","HC5"
+)
+
+# drop them
+bankrupt0 <- bankrupt0[, !(colnames(bankrupt0) %in% drop_vars)]
+
+print(colnames(bankrupt0))
+
+# Convert all other columns to numeric except the character ones
+numeric_col_names <- names(bankrupt0)[!names(bankrupt0) %in% char_cols]
+
+# Convert to numeric with warnings to see what fails
+for(col in numeric_col_names) {
+  bankrupt0[[col]] <- as.numeric(bankrupt0[[col]])
+}
+
+# Convert Bankrupt to factor
+bankrupt0$Bankrupt=as.factor(bankrupt0$Bankrupt)
+
+# Hospital-specific median imputation
+library(dplyr)
+
+bankrupt <- bankrupt0 %>%
+  group_by(Name) %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.na(.x), median(.x, na.rm = TRUE), .x))) %>%
+  ungroup() %>%
+  # Fill any remaining NAs with overall median (for hospitals with all missing values)
+  mutate(across(where(is.numeric), ~ ifelse(is.na(.x), median(.x, na.rm = TRUE), .x)))
+
+bankrupt0$Name=NULL
+bankrupt$Name=NULL
+
+# Create copy
+bankrupt$Bankrupt=as.factor(bankrupt$Bankrupt)
+remaining_nas <- sapply(bankrupt, function(x) sum(is.na(x)))
+print("Remaining NAs after two-stage imputation:")
+print(remaining_nas[remaining_nas > 0])
+
+# Plot missing value map
+missmap(bankrupt, x.cex = 0.5)
+
+```
+
+## Scale Appropriate Variables
+
+
+```{r}
+
+table(bankrupt$Bankrupt)
+
+# Scale down the 'AdjPxDays.y.1.' column by dividing by 10000
+bankrupt$AdjPxDays.y.1. <- bankrupt$AdjPxDays.y.1. / 10000
+
+# Scale down the 'AdjPxDays.y.2.' column by dividing by 10000
+bankrupt$AdjPxDays.y.2. <- bankrupt$AdjPxDays.y.2. / 10000
+
+# Scale down the 'AdjPxDays.y.2.' column by dividing by 10000
+bankrupt$AdjPxDays.y.3. <- bankrupt$AdjPxDays.y.3. / 10000
+
+bankrupt$Bankrupt=as.factor(bankrupt$Bankrupt)
+
+bankrupt2=bankrupt  #for use in re-estimated BRKFSST model
+```
+
+# Descriptives & Correlations
+
+## Descriptives
+
+```{r}
+
+# Print the rounded summary statistics of the 'bankrupt' data frame
+myprint(round(describe(bankrupt, IQR = TRUE, quant = c(.25, .75)), 3))
+
+# Print the rounded summary statistics of the subset of 'bankrupt' data frame
+myprint(round(describe(bankrupt[bankrupt$Bankrupt == 1,], IQR = TRUE, quant = c(.25, .75)), 3))
+
+```
+
+
+
+## Distributions / Box Cox
+
+* Note:  We deliberately did not use transformations to support practitioner use.
+#We did investigate the optimal Box-Cox transformations, however. 
+
+
+
+# Training / Validation Sets
+
+We use a stratified split of the original data to be sure sufficient 
+observations of bankrupt were in each  group.
+
+```{r}
+
+objects_to_remove <- c("data_sets", "set1", "set2", "set3", "set4", "set5")
+rm(list = objects_to_remove[objects_to_remove %in% ls()])
+
+set.seed(1234)
+# Create stratified splits using caret
+create_splits <- function(test_size) {
+  train_indices <- createDataPartition(bankrupt$Bankrupt, p = 1 - test_size, list = FALSE)
+  
+  train <- bankrupt[train_indices, ]
+  test <- bankrupt[-train_indices, ]
+  
+  # Convert Bankrupt to factor in both train and test
+  train$Bankrupt <- as.factor(train$Bankrupt)
+  test$Bankrupt <- as.factor(test$Bankrupt)
+  
+  list(train = train, test = test)
+}
+
+data_sets <- list(
+  set1 = create_splits(0.5),  # 50% test
+  set2 = create_splits(0.4),  # 40% test  
+  set3 = create_splits(0.3),  # 30% test
+  set4 = create_splits(0.2),  # 20% test
+  set5 = create_splits(0.1)   # 10% test
+)
+
+
+# Check results
+for (set_name in names(data_sets)) {
+  cat("\n", set_name, ":\n")
+  cat("Train:\n")
+  print(table(data_sets[[set_name]]$train$Bankrupt))
+  cat("Test:\n")
+  print(table(data_sets[[set_name]]$test$Bankrupt))
+}
+
+# Extract train and test sets with factors already converted
+t1 <- data_sets$set1$train
+t2 <- data_sets$set2$train
+t3 =data_sets$set3$train
+t4 <- data_sets$set4$train
+t5 <- data_sets$set5$train
+
+test1 <- data_sets$set1$test
+test2 <- data_sets$set2$test
+test3 <- data_sets$set3$test
+test4 <- data_sets$set4$test
+test5 <- data_sets$set5$test
+```
+
+# Scale-Not Done for Interpretability
+
+* We scale only for models requiring it.  Specifically, we scale for ElasticNet applied to the training set (3-Fold CV), the Perceptron, and the Support Vector Machine estimates.
+
+
+# Rebalance Training Set
+
+The data are highly imbalanced. We generate observations to learn about bankruptcy.
+We use mwmote to focus our search on noisy observations.
+
+```{r}
+
+
+myrebalance <- function(x, n) {
+  # Force Bankrupt into a clean factor vector
+  x$Bankrupt <- as.factor(as.character(x$Bankrupt))
+  
+  # Drop unused levels, just in case
+  x$Bankrupt <- droplevels(x$Bankrupt)
+  
+  # Make sure mwmote sees a data.frame, not tibble quirks
+  x <- as.data.frame(x)
+  
+  # Compute how many synthetic samples to generate
+  n_to_add <- n * (table(x$Bankrupt)[1] - table(x$Bankrupt)[2])
+  
+  tmp1 <- mwmote(
+    x,
+    numInstances = n_to_add,
+    classAttr   = "Bankrupt",
+    kNoisy      = 5,
+    kMajority   = 7,
+    threshold   = 0.6
+  )
+  
+  rbind(x, tmp1)
+}
+
+
+
+train1 <- myrebalance_smote(t1, 1)
+train2 <- myrebalance(t2, 1)
+train3 <- myrebalance(t3, 1)
+train4 <- myrebalance(t4, 1)
+train5 <- myrebalance(t5, 1)
+
+# Test sets remain unchanged
+test1 <- data_sets$set1$test
+test2 <- data_sets$set2$test
+test3 <- data_sets$set3$test
+test4 <- data_sets$set4$test
+test5 <- data_sets$set5$test
+
+# Check the results
+cat("\nFinal class distributions:\n")
+cat("Train1 (MWMOTE):", table(train1$Bankrupt), "- Mean:", mean(as.numeric(as.character(train1$Bankrupt))), "\n")
+cat("Train2 (MWMOTE):", table(train2$Bankrupt), "- Mean:", mean(as.numeric(as.character(train2$Bankrupt))), "\n")
+cat("Train3 (MWMOTE):", table(train3$Bankrupt), "- Mean:", mean(as.numeric(as.character(train3$Bankrupt))), "\n")
+cat("Train4 (MWMOTE):", table(train4$Bankrupt), "- Mean:", mean(as.numeric(as.character(train4$Bankrupt))), "\n")
+cat("Train5 (MWMOTE):", table(train5$Bankrupt), "- Mean:", mean(as.numeric(as.character(train5$Bankrupt))), "\n")
+
+```
+
+
+# Interim Write
+
+```{r}
+
+#Write the data for interim use.
+
+write.csv(train1, 'train1.csv', row.names = FALSE)
+write.csv(test1,'test1.csv', row.names=FALSE)
+write.csv(train2, 'train2.csv', row.names = FALSE)
+write.csv(test2,'test2.csv', row.names=FALSE)
+write.csv(train3, 'train3.csv', row.names = FALSE)
+write.csv(test3,'test3.csv', row.names=FALSE)
+write.csv(train4, 'train4.csv', row.names = FALSE)
+write.csv(test4,'test4.csv', row.names=FALSE)
+write.csv(train5, 'train5.csv', row.names = FALSE)
+write.csv(test5,'test5.csv', row.names=FALSE)
+
+```
+
+# Interim Read
+
+```{r}
+
+#Read the data for interim use.
+train1=read.csv('train1.csv')
+test1=read.csv('test1.csv')
+
+train2=read.csv('train2.csv')
+test2=read.csv('test2.csv')
+
+train3=read.csv('train3.csv')
+test3=read.csv('test3.csv')
+
+train4=read.csv('train4.csv')
+test4=read.csv('test4.csv')
+
+train5=read.csv('train5.csv')
+test5=read.csv('test5.csv')
+
+# Ohlson O1 with negative total assets converted in dataframe.
+
+```
+
+
+# Analytical Functions
+
+## Nagelkerke
+
+```{r}
+
+# Function to calculate Nagelkerke's R-squared for a given model
+myr2=function(mod) {
+  NagelkerkeR2(mod)$R2
+}
+
+```
+
+## Confusion Matrix
+
+For use when functions support it
+
+```{r}
+# Function to create a confusion matrix for a given model and dataset
+
+mycm <- function(mod, dat) {
+  # Predict probabilities using the model on the given dataset
+  mypred <- round(predict(mod, dat, type = 'response'), 3)
+  # Convert probabilities to binary predictions using a threshold of 0.5
+  mypred_binary <- ifelse(mypred < 0.5, 0, 1)
+  
+  # Create the confusion matrix
+  cm <- confusionMatrix(as.factor(mypred_binary), as.factor(dat$Bankrupt), positive = '1', mode = "prec_recall")
+  
+  # Calculate AUC
+  roc_obj <- roc(as.numeric(dat$Bankrupt), as.numeric(mypred))
+  auc_value <- auc(roc_obj)
+  
+  # Calculate PR-AUC
+  pr_obj <- pr.curve(scores.class0 = mypred, weights.class0 = as.numeric(dat$Bankrupt) == 1, curve = FALSE)
+  pr_auc_value <- pr_obj$auc.integral
+  
+  #Misclass Rate
+  misclass= 1-sum(diag(cm$table))/sum(cm$table)
+  
+  cm$byClass=round(c(cm$byClass,AUC = auc_value, PR_AUC = pr_auc_value, MISS=misclass),3)
+
+  return(cm)
+}
+
+```
+
+## Plot Confusion Matrix
+
+```{r}
+
+
+# Function to convert confusion matrix to data frame for ggplot
+confusion_matrix_to_df <- function(conf_matrix) {
+  df <- as.data.frame(as.table(conf_matrix$table))
+  df$Percentage <- df$Freq / rowSums(conf_matrix$table)[df$Reference] * 100
+  df$Correct <- ifelse(df$Reference == df$Prediction, "Correct", "Incorrect")
+  df$Majority <- ifelse(df$Percentage >= 50, "Majority", "Minority")
+  df$Shade <- interaction(df$Correct, df$Majority)
+  df$Reference <- factor(df$Reference, levels = rev(levels(df$Reference)))
+  return(df)
+}
+shade_colors <- c("Correct.Majority" = "darkgreen",
+                  "Correct.Minority" = "lightgreen",
+                  "Incorrect.Majority" = "darkred",
+                  "Incorrect.Minority" = "lightcoral")
+
+plot_confusion_matrix <- function(df, title) {
+  ggplot(df, aes(x = Prediction, y = Reference, fill = Shade)) +
+    geom_tile() +
+    geom_text(aes(label = Freq), color = "white", size = 5) +
+    scale_fill_manual(values = shade_colors) +
+    labs(title = title, x = "Predicted", y = "Actual") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          legend.position = "none")  # Remove the legend
+}
+
+
+```
+
+
+
+## Linearity Checks
+
+```{r}
+# Function to check linearity of the logit for a given model and dataset
+mylinearity <- function(mod, dat) {
+  # Predict probabilities using the model on the given dataset
+  mypred <- round(predict(mod, dat, type = 'response'), 3)
+  # Avoid log(0) by adding a small epsilon to the predictions
+  epsilon <- 1e-15
+  mypred <- pmin(pmax(mypred, epsilon), 1 - epsilon)
+  # Calculate logits (log-odds)
+  logits <- log(mypred / (1 - mypred))
+  # Select only numeric columns from the dataset for plotting
+  forplot <- select_if(dat, is.numeric)
+  # Loop through each numeric column and plot it against the logits
+  for (i in 1:ncol(forplot)) {
+    print(plot(forplot[, i] ~ logits, ylab = colnames(forplot)[i], col = 'blue'))
+  }
+}
+```
+
+
+## Outlier checks
+
+```{r}
+# Function to identify potential outliers in the model using leverage plot
+myoutliers <- function(mod) {
+  print(plot(mod, which = 4, id.n = 5))
+}
+```
+
+
+## GLM Fit
+
+```{r}
+
+myGLMfit <- function(train, test) {
+  suppressWarnings({
+    # Step 1: Initial fit
+    initial_model <- glm(
+      as.factor(Bankrupt) ~ .,
+      data = train,
+      family = "binomial",
+      control = glm.control(maxit = 10000)
+    )
+    
+    # Step 2: Outlier detection (Cook’s distance > 1, only drop from class 0)
+    cooks_d <- cooks.distance(initial_model)
+    outliers <- which(cooks_d > 1)
+    
+    if (length(outliers) > 0) {
+      outliers_to_remove <- outliers[train$Bankrupt[outliers] == 0]
+      if (length(outliers_to_remove) > 0) {
+        train <- train[-outliers_to_remove, ]
+      }
+    }
+    
+    # Step 3: Refit model without outliers
+    final_model <- glm(
+      as.factor(Bankrupt) ~ .,
+      data = train,
+      family = "binomial",
+      control = glm.control(maxit = 10000)
+    )
+    
+    # Step 4: Diagnostics
+    cm <- mycm(final_model, test)
+    capture.output(mylinearity(final_model, train))
+    capture.output(myoutliers(final_model))
+    
+    # Step 5: Predictions and coefficients
+    mypred  <- predict(final_model, test, type = "response")
+    mycoefs <- coefficients(final_model)
+    
+    # Step 6: Rescale coefficients to min–max of predictors
+    original_coefs <- coef(final_model)
+    
+    # Skip first column (Bankrupt response), apply min–max on predictors
+    mins <- sapply(train[-1], min)
+    maxs <- sapply(train[-1], max)
+    
+    adjusted_coefs <- original_coefs[-1] * (maxs - mins)
+    adjusted_intercept <- original_coefs[1] -
+      sum(original_coefs[-1] * mins / (maxs - mins))
+    
+    adjusted_coefs <- c(adjusted_intercept, adjusted_coefs)
+    
+    # Step 8: Return everything useful
+    return(list(
+      confusion_matrix = cm,
+      mod = final_model,
+      coefficients = mycoefs,
+      outliers = outliers,
+      predictions = mypred,
+      minmaxcoef = adjusted_coefs
+    ))
+  })
+}
+
+```
+
+## GLM Summary
+
+```{r}
+
+glm_summary <- function(glm_model) {
+  # Extract coefficients
+  temp=summary(glm_model)
+  temp=as.data.frame(temp$coefficients)
+  temp=round(temp,3)
+  # Calculate log odds and odds ratios
+  temp$Odds=round(exp(temp$Estimate),3)
+  
+  # Calculate VIF values with error handling
+  temp$vif =c('NA', round(vif(glm_model),3))
+  
+
+  return(temp)
+}
+
+```
+
+## Perceptron (M4b)
+
+```{r}
+
+myPerceptronFit <- function(train, test) {
+  # Convert response variable to numeric (0/1) and don't normalize it
+  train$Bankrupt <- as.numeric(as.factor(train$Bankrupt)) - 1  # Subtract 1 to ensure 0/1
+  test$Bankrupt <- as.numeric(as.factor(test$Bankrupt)) - 1    # Subtract 1 to ensure 0/1
+
+  # Normalize only the predictor variables using min-max scaling
+  normalize <- function(x) {
+    return((x - min(x)) / (max(x) - min(x) + 0.0001))
+  }
+  
+  # Normalize all columns except the response variable
+  train_norm <- cbind(Bankrupt = train$Bankrupt, as.data.frame(lapply(train[-1], normalize)))
+  test_norm <- cbind(Bankrupt = test$Bankrupt, as.data.frame(lapply(test[-1], normalize)))
+  
+  # Create a formula for the neural network
+  features <- names(train)[-1] # All columns except the first (target variable)
+  formula <- as.formula(paste("Bankrupt ~", paste(features, collapse = " + ")))
+  
+  # Define the exclude matrix correctly
+  exclude <- matrix(c(
+    2, 1, 1,  # From hidden neuron 1 (Layer 2) to output neuron 1 (Layer 3)
+    2, 2, 1   # From bias (Layer 2) to output neuron 1 (Layer 3)
+  ), ncol = 3, byrow = TRUE)
+
+  # Set constant weights for the excluded connections
+  constant_weights <- c(0.00001, 1.0)
+  
+  # We steal the starting weights as the average of the converged estimates previously done.
+  #This speeds up processing for a non-GPU function.
+  sw=c(9.29, -0.35, 0.87, -0.46, -0.33, -1.02, -19.45, 
+       20.26,-0.91, -0.39, 1.65, -0.58, 0.11, 1, 0 )
+  
+  # Train the neural network using neuralnet with tanh activation and SSE loss
+  nn_model <- neuralnet(
+    formula,
+    data = train_norm,
+    stepmax = 1e7,
+    startweights=sw,
+    hidden = 1,
+    threshold = 0.01,
+    rep = 1,  #initially set higher but reduced since sw provide vicinity of optimum
+    err.fct = 'sse',        # Use Sum of Squared Errors as the loss function
+    act.fct = 'tanh',       # Use Tanh as the activation function
+    constant.weights = constant_weights,
+    exclude = exclude,      # Exclude the bias to the output
+    linear.output = FALSE, 
+    likelihood = FALSE,     # Set to FALSE as we're using SSE loss
+    lifesign='minimal',
+    lifesign.step=1000
+  )
+  
+  # Generate predictions
+  raw_predictions <- compute(nn_model, test_norm[, -1])$net.result
+  predictions <- ifelse(raw_predictions > 0, 1, 0)  # Adjust threshold for tanh
+
+  # Ensure predictions and actual values are factors with the same levels
+  predictions <- factor(predictions, levels = c(0, 1))
+  test_norm$Bankrupt <- factor(test_norm$Bankrupt, levels = c(0, 1))
+  
+  # Confusion matrix
+  cm <- caret::confusionMatrix(predictions, test_norm$Bankrupt, positive = '1', mode = "prec_recall")
+  
+  # Calculate AUC and PR AUC
+  auc <- pROC::roc(test_norm$Bankrupt, as.numeric(raw_predictions))$auc
+  
+
+  
+  # PR AUC calculation using only the positive class
+  fg <- raw_predictions[test_norm$Bankrupt == 1] # Scores for the positive class
+  bg <- raw_predictions[test_norm$Bankrupt == 0] # Scores for the negative class
+  
+  aucpr <- PRROC::pr.curve(scores.class0 = fg, scores.class1 = bg)$auc.integral
+  
+   #Miss rate
+  MISS=1-sum(diag(cm$table))/sum(cm$table)
+  
+  # Add AUC, PR AUC, and F1 score to the confusion matrix results
+  cm$byClass <- c(cm$byClass, AUC = auc, PR_AUC = aucpr, MISS=MISS)
+  
+  # Extract weights and bias for the first hidden layer
+  weights_list <- nn_model$weights[[1]] # Extracting weights
+  input_to_hidden_weights <- weights_list[[1]][-1] # Weights from input to hidden layer
+  bias_hidden <- weights_list[[1]][1] # Bias weight for the hidden layer
+  hidden_to_output_weight <- weights_list[[2]][-1] # Weight from hidden layer to output
+  bias_output <- weights_list[[2]][1] # Bias weight for the output layer
+  
+  # Combine all weights into a single dataframe
+  weight_df <- data.frame(
+    variable = c("Bias_Hidden", features, "Hidden_to_Output", "Bias_Output"),
+    weight = c(bias_hidden, input_to_hidden_weights, hidden_to_output_weight, bias_output)
+  )
+  
+  # Return results
+  return(list(confusion_matrix = cm, model = nn_model, predictions = predictions, coefficients = weight_df))
+}
+
+
+
+
+
+
+
+
+
+```
+
+## SVM Function (M4c)
+
+```{r}
+
+mySVMFit=function(train, test) {
+  myminmax=function(x) {(x - min(x)) / (max(x) - min(x))}
+  # Apply normalization only to numeric columns
+  mynames=colnames(train)
+  train=as.data.frame(apply(train,2, myminmax))
+  test=as.data.frame(apply(test, 2, myminmax))
+  colnames(train)=mynames
+  colnames(test)=mynames
+ 
+
+  # Fit the SVM model using kernlab with probability enabled
+  set.seed(42)
+  svm_model=ksvm(Bankrupt ~ ., data = train, scaled=FALSE,kernel = "vanilladot", type="C-svc", prob.model = TRUE)
+  
+   # Extract SVM weights
+  weights=colSums(svm_model@xmatrix[[1]] * svm_model@coef[[1]])
+  
+  # Generate predictions with probabilities
+  predictions <- predict(svm_model, test, type = "probabilities")
+  predictions=round(predictions[,2],1)
+  predicted_classes <- factor(predictions, levels = c('0','1'))
+  y=factor(test$Bankrupt, levels = c('0','1'))
+
+  # Confusion matrix
+  cm <- confusionMatrix(predicted_classes, y, positive='1', mode = "prec_recall")
+  
+  # Calculate ROC AUC
+  roc_curve <- roc.curve(test$Bankrupt, predictions, max.compute=TRUE)
+  
+  # Calculate PR AUC
+  pr_curve <- pr.curve(scores.class0 = predictions, weights.class0 = as.numeric(test$Bankrupt) == 1)
+  
+    #Miss rate
+  MISS=1-sum(diag(cm$table))/sum(cm$table)
+
+  # Add AUC, PR_AUC, and F1 score to the confusion matrix results
+  cm$byClass <- c(cm$byClass,AUC=roc_curve$auc, PR_AUC=pr_curve$auc.integral, MISS=MISS)
+  
+
+  
+  # Return results
+  return(list(model = svm_model,confusion_matrix=cm, probs=predictions, predicted=predicted_classes, roc=roc_curve, pr=pr_curve, coefficients=weights))
+}
+
+
+```
+
+
+## Unique Variable Tree Model (M4d)
+
+Allows variables in one-time on left and right branches
+
+```{r}
+
+# Function to find the best split based on Gini impurity
+best_split_gini <- function(data, response_var, used_vars) {
+  best_var <- NULL
+  best_gini <- Inf
+  best_split <- NULL
+
+  response <- data[[response_var]]
+  predictors <- setdiff(names(data), c(response_var, used_vars))
+
+  for (var in predictors) {
+    unique_values <- unique(data[[var]])
+    
+    for (val in unique_values) {
+      left_split <- response[data[[var]] <= val]
+      right_split <- response[data[[var]] > val]
+
+      if (length(left_split) == 0 | length(right_split) == 0) {
+        next
+      }
+
+      gini_left <- 1 - sum((table(left_split) / length(left_split))^2)
+      gini_right <- 1 - sum((table(right_split) / length(right_split))^2)
+
+      weighted_gini <- (length(left_split) / length(response)) * gini_left + 
+                       (length(right_split) / length(response)) * gini_right
+
+      if (!is.na(weighted_gini) & weighted_gini < best_gini) {
+        best_gini <- weighted_gini
+        best_var <- var
+        best_split <- val
+      }
+    }
+  }
+
+  list(variable = best_var, split = best_split)
+}
+
+# Custom function to fit a decision tree model using unique variables for each split up to depth 5
+fit_decision_tree <- function(train_set, test_set, response_var = "Bankrupt", max_depth = 10) {
+  used_vars <- c()
+  splits <- list()
+  
+  # Find the best splits for each level of the tree up to max_depth
+  for (i in 1:max_depth) {
+    split <- best_split_gini(train_set, response_var, used_vars)
+    if (!is.null(split$variable)) {
+      used_vars <- c(used_vars, split$variable)
+      splits[[i]] <- split
+      train_set[[split$variable]] <- ifelse(train_set[[split$variable]] <= split$split, 1, 0)
+      test_set[[split$variable]] <- ifelse(test_set[[split$variable]] <= split$split, 1, 0)
+    }
+  }
+
+  # Ensure all split columns are numeric
+  for (i in 1:length(splits)) {
+    train_set[[splits[[i]]$variable]] <- as.numeric(train_set[[splits[[i]]$variable]])
+    test_set[[splits[[i]]$variable]] <- as.numeric(test_set[[splits[[i]]$variable]])
+  }
+
+  # Create the formula for the decision tree
+  if (length(splits) > 0) {
+    split_vars <- sapply(splits, function(x) x$variable)
+    tree_formula <- as.formula(paste(response_var, "~", paste(split_vars, collapse = "+")))
+  } else {
+    stop("No valid splits found.")
+  }
+
+  # Build the decision tree using the unique split variables on the training set
+  tree_model <- rpart(tree_formula, data = train_set, method = "class", control = rpart.control(maxdepth = max_depth, x=TRUE, y=TRUE))
+
+  # Plot the decision tree with labeled variables
+  rpart.plot(tree_model, main = "Decision Tree using Unique Splits", type = 4, extra = 106)
+  
+# Generate predictions with probabilities
+  prediction_probs <- predict(tree_model, test_set, type = "prob")[,2]
+  predictions <- ifelse(prediction_probs > 0.5, 1, 0)
+  
+  # Create a confusion matrix
+  conf_matrix <- caret::confusionMatrix(as.factor(predictions), 
+                                        as.factor(test_set[[response_var]]), positive = "1", 
+                                        mode = "prec_recall")
+  
+  # Calculate ROC AUC
+  roc_curve <- roc(test_set[[response_var]], prediction_probs)
+  auc_value <- auc(roc_curve)
+  
+  #Miss rate
+  MISS=1-sum(diag(conf_matrix$table))/sum(conf_matrix$table)
+  
+  # Calculate PR AUC
+  pr_curve <- pr.curve(scores.class0 = prediction_probs, weights.class0 = as.numeric(test_set[[response_var]]) == 1)
+  pr_auc_value <- pr_curve$auc.integral
+  
+  # Add AUC, PR_AUC, and F1 score to the confusion matrix results
+  conf_matrix$byClass <- c(conf_matrix$byClass, AUC = auc_value, PR_AUC = pr_auc_value, MISS=MISS)
+  
+  # Print the tree structure
+  print(tree_model)
+  
+  # Return results
+  return(list(confusion_matrix = conf_matrix, model = tree_model, predictions = predictions, splits = splits))
+}
+
+```
+
+## Metrics
+
+```{r}
+
+mymetrics=function(m1,m2,m3,m4,m5){
+  mat=rbind(m1$byClass, m2$byClass,m3$byClass,m4$byClass,m5$byClass)
+  colnames(mat)=names(m1$byClass)
+  rownames(mat)=c('50%', '60%', '70%', '80%','90%')
+  return(mat)
+}
+
+```
+
+## Coefficients
+
+```{r}
+
+mycoefs=function(m1,m2,m3,m4,m5){
+  mycoef=rbind(m1$coefficients,m2$coefficients,m3$coefficients,m4$coefficients, m5$coefficients)
+  rownames(mycoef)=c('50%', '60%', '70%', '80%','90%')
+  return(mycoef)
+}
+
+```
+
+## Outlier Length
+
+```{r}
+
+outlength=function(m1,m2,m3,m4,m5,x1=0,x2=0,x3=0,x4=0,x5=0)
+{
+  cooks=c(length(m1$outliers)+x1, length(m2$outliers)+x2, length(m3)+x3, length(m4$outliers)+x4,length(m5$outliers)+x5)
+}
+
+```
+
+# Models  
+
+## Structure
+```{r}
+table(train1$Bankrupt)
+table(test1$Bankrupt)
+```
+
+
+## M1b:  Altman Re-estimated
+
+```{r}
+
+m1b_50 = myGLMfit(train1[, c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")],
+                  test1[,  c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+m1b_60 = myGLMfit(train2[, c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")],
+                  test2[,  c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+m1b_70 = myGLMfit(train3[, c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")],
+                  test3[,  c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+m1b_80 = myGLMfit(train4[, c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")],
+                  test4[,  c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+m1b_90 = myGLMfit(train5[, c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")],
+                  test5[,  c("Bankrupt", "Alt1Ohls3.y.1.", "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+
+# Create a list of m1b_* objects
+m1b_list <- list(m1b_50, m1b_60, m1b_70, m1b_80, m1b_90)
+
+# Create a list of the models
+m1b_modlist <- lapply(m1b_list, function(x) x$mod)
+
+# Extract the confusion_matrix from each object
+cm1b_list <- lapply(m1b_list, function(x) x$confusion_matrix)
+
+# Use do.call to pass the confusion matrices as arguments to the mymetrics function
+mymat1b <- do.call(mymetrics, cm1b_list)
+
+# And for the coefficients
+myCoefmat1b=do.call(mycoefs, m1b_list)
+
+#And for the outliers
+cooks_outliersm1b=outlength(m1b_50, m1b_60, m1b_70, m1b_80,m1b_90,8,4,0,0,0)
+
+#And for the coefficient tables
+m1b_coef_list<- lapply(seq_along(m1b_modlist), function(i) {
+  glm_summary(m1b_modlist[[i]])
+})
+
+names(m1b_coef_list) <- c("50%", "60%", "70%", "80%", "90%")
+
+temp=cbind(mymat1b[, c(11, 5,6,7, 2,4, 12,13,14)],myCoefmat1b)
+temp=as.data.frame(t(temp))
+
+
+```
+
+### M1b Output
+
+```{r}
+
+# Print Accuracy metrics & Coefficients
+myprint(temp)
+
+# Define the labels for each plot
+labels <- c("M1b 50%", "M1b 60%", "M1b 70%", "M1b 80%", "M1b 90%")
+
+#cm_list <- list(cm1b_50, cm1b_60, cm1b_70, cm1b_80, cm1b_90)
+
+# Apply the confusion_matrix_to_df and plot_confusion_matrix functions in sequence
+plot_list <- lapply(seq_along(cm1b_list), function(i) {
+  df <- confusion_matrix_to_df(cm1b_list[[i]])
+  plot_confusion_matrix(df, labels[i])
+})
+
+# Assign each plot to a specific variable if needed
+M1bplot1 <- plot_list[[1]]
+M1bplot2 <- plot_list[[2]]
+M1bplot3 <- plot_list[[3]]
+M1bplot4 <- plot_list[[4]]
+M1bplot5 <- plot_list[[5]]
+
+
+# Arrange the plots side by side
+grid.arrange(M1bplot1, M1bplot2, M1bplot3, M1bplot4, M1bplot5, ncol = 3)
+
+# Removed Outliers
+myprint(cooks_outliersm1b)
+
+# Print Coefficient Tables
+
+myprint(m1b_coef_list)
+
+
+
+```
+
+
+
+## M1a:  Altman Original
+
+```{r}
+
+
+myalt <- function(test) {
+  test$Z <- 6.72 * test$Alt1Ohls3.y.1. +
+            1.05 * test$AltmanX2.y.1. +
+            6.5 * test$AltmanX3.y.1. +
+            3.26 * test$AltmanX4.y.1.
+  
+  # Calculate Decision Rule
+  test$Decision <- ifelse(test$Z < 1.1, 1, 0)
+  
+  # Ensure factors have the same levels
+  test$Decision <- factor(test$Decision, levels = c(0, 1))
+  test$Bankrupt <- factor(test$Bankrupt, levels = c(0, 1))
+  
+  # Confusion Matrix
+  cm <- caret::confusionMatrix(as.factor(test$Decision), as.factor(test$Bankrupt), positive = "1", mode = "prec_recall")
+  
+  # Calculate ROC AUC
+  roc_curve <- roc(test$Bankrupt, test$Z)
+  auc_value <- auc(roc_curve)
+  
+  # Calculate PR AUC
+  fg <- test$Z[test$Bankrupt == 1]
+  bg <- test$Z[test$Bankrupt == 0]
+  pr_curve <- pr.curve(scores.class0 = fg, scores.class1 = bg, curve = TRUE)
+  pr_auc_value <- pr_curve$auc.integral
+  
+  #Miss rate
+  MISS=1-sum(diag(cm$table))/sum(cm$table)
+  
+  # Add AUC and PR AUC to the confusion matrix results
+  cm$byClass <- c(cm$byClass, AUC = auc_value, PR_AUC = pr_auc_value, MISS=MISS)
+  
+  return(cm)
+}
+
+print(colnames(test1[, c("Bankrupt", "Alt1Ohls3.y.1.", 
+                         "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")]))
+
+
+cm1a_50 <- myalt(test1[, c("Bankrupt", "Alt1Ohls3.y.1.", 
+                           "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+cm1a_60 <- myalt(test2[, c("Bankrupt", "Alt1Ohls3.y.1.", 
+                           "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+cm1a_70 <- myalt(test3[, c("Bankrupt", "Alt1Ohls3.y.1.", 
+                           "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+cm1a_80 <- myalt(test4[, c("Bankrupt", "Alt1Ohls3.y.1.", 
+                           "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")]) # no outliers!
+
+cm1a_90 <- myalt(test5[, c("Bankrupt", "Alt1Ohls3.y.1.", 
+                           "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.")])
+
+
+mymat1a <- rbind(cm1a_50$byClass, cm1a_60$byClass, cm1a_70$byClass, cm1a_80$byClass, cm1a_90$byClass)
+mymat1a <- round(mymat1a, 3)
+rownames(mymat1a) <- c('50%', '60%', '70%', '80%', '90%')
+
+
+
+
+
+```
+
+### M1a Output
+
+```{r}
+
+myprint(mymat1a[, c(11, 5,6,7, 2,4, 12,13,14)])
+
+df1 <- confusion_matrix_to_df(cm1a_50)
+df2 <- confusion_matrix_to_df(cm1a_60)
+df3 <- confusion_matrix_to_df(cm1a_70)
+df4 <- confusion_matrix_to_df(cm1a_80)
+df5 <- confusion_matrix_to_df(cm1a_90)
+
+# Create individual plots
+M1aplot1 <- plot_confusion_matrix(df1, "M1a 50%")
+M1aplot2 <- plot_confusion_matrix(df2, "M1a 60%")
+M1aplot3 <- plot_confusion_matrix(df3, "M1a 70%")
+M1aplot4 <- plot_confusion_matrix(df4, "M1a 80%")
+M1aplot5 <- plot_confusion_matrix(df5, "M1a 90%")
+
+
+# Arrange the plots side by side
+grid.arrange(M1aplot1, M1aplot2, M1aplot3, M1aplot4, M1aplot5, ncol = 3)
+
+
+
+
+
+```
+
+## M2b:  Ohlson Re-estimated
+
+
+```{r}
+
+m2b_50 = myGLMfit(train1[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")],
+                  test1[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+m2b_60 = myGLMfit(train2[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")],
+                  test1[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+m2b_70 = myGLMfit(train3[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")],
+                  test1[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+m2b_80 = myGLMfit(train4[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")],
+                  test1[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+m2b_90 = myGLMfit(train5[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")],
+                  test1[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+
+# handle outliers
+m2b_60 = myGLMfit(train2[-m2b_60$outliers, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                                             "OhlsonX9.y.1.")],
+                  test2[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+m2b_70 = myGLMfit(train3[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                                             "OhlsonX9.y.1.")],
+                  test3[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+m2b_80 = myGLMfit(train4[,c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                                             "OhlsonX9.y.1.")],
+                  test4[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+m2b_90 = myGLMfit(train5[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                                             "OhlsonX9.y.1.")],
+                  test5[,  c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                             "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                             "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                             "OhlsonX9.y.1.")])
+
+
+# Create a list of your m2b_* objects
+m2b_list <- list(m2b_50, m2b_60, m2b_70, m2b_80, m2b_90)
+
+# Create a list of the models
+m2b_modlist <- lapply(m2b_list, function(x) x$mod)
+
+# Extract the confusion_matrix from each object
+cm2b_list <- lapply(m2b_list, function(x) x$confusion_matrix)
+
+# Use do.call to pass the confusion matrices as arguments to the mymetrics function
+mymat2b <- do.call(mymetrics, cm2b_list)
+
+# And for the coefficients
+myCoefmat2b=do.call(mycoefs, m2b_list)
+
+#And for the outliers
+cooks_outliersm2b=outlength(m2b_50, m2b_60, m2b_70, m2b_80,m2b_90,6,1,6,2,4)
+
+#And for the coefficient tables
+m2b_coef_list<- lapply(seq_along(m2b_modlist), function(i) {
+  glm_summary(m2b_modlist[[i]])
+})
+
+names(m2b_coef_list) <- c("50%", "60%", "70%", "80%", "90%")
+
+temp=cbind(mymat2b[, c(11, 5,6,7, 2,4, 12,13,14)],myCoefmat2b)
+temp=as.data.frame(t(temp))
+
+
+```
+
+### M2b Output
+
+```{r}
+
+# Print Accuracy metrics & Coefficients
+myprint(temp)
+
+# Define the labels for each plot
+labels <- c("M2b 50%", "M2b 60%", "M2b 70%", "M2b 80%", "M2b 90%")
+
+#cm_list <- list(cm2b_50, cm2b_60, cm2b_70, cm2b_80, cm2b_90)
+
+# Apply the confusion_matrix_to_df and plot_confusion_matrix functions in sequence
+plot_list <- lapply(seq_along(cm2b_list), function(i) {
+  df <- confusion_matrix_to_df(cm2b_list[[i]])
+  plot_confusion_matrix(df, labels[i])
+})
+
+# Assign each plot to a specific variable if needed
+m2bplot1 <- plot_list[[1]]
+m2bplot2 <- plot_list[[2]]
+m2bplot3 <- plot_list[[3]]
+m2bplot4 <- plot_list[[4]]
+m2bplot5 <- plot_list[[5]]
+
+
+# Arrange the plots side by side
+grid.arrange(m2bplot1, m2bplot2, m2bplot3, m2bplot4, m2bplot5, ncol = 3)
+
+# Removed Outliers
+myprint(cooks_outliersm2b)
+
+# Print Coefficient Tables
+
+myprint(m2b_coef_list)
+
+
+```
+
+
+
+## M2a: Ohlson Original
+
+
+```{r}
+
+myohl=function(test) 
+  {
+  test$OhlsonX1.y.1.[test$OhlsonX1.y.1.<0]=.1
+  test$OhlsonX1.y.1.=log(test$OhlsonX1.y.1.)
+  
+  #Ohlson Score
+  test$O = 
+    -1.32
+  -0.407*test$OhlsonX1.y.1.
+  +6.03*test$OhlsonX2.y.1.
+  -1.43*test$Alt1Ohls3.y.1.
+  +0.0757*test$OhlsonX4.y.1.
+  -2.37*test$OhlsonX5.y.1.
+  -1.83*test$OhlsonX6.y.1.
+  +0.285*test$OhlsonX7.y.1.
+  -1.72*test$OhlsonX8.y.1.
+  -0.521*test$OhlsonX9.y.1.
+  
+  #Convert to Probabilities
+  suppressWarnings({
+  lnprob=(test$O)-log((1+exp(test$O)))
+  prob=exp(lnprob)
+  test$Decision=ifelse(prob<.5,0,1) 
+  cm=caret::confusionMatrix(as.factor(test$Decision), as.factor(test$Bankrupt), positive="1", mode = "prec_recall")
+  
+  #Curves
+  roc_curve <- roc(test$Bankrupt, test$O)$auc
+  pr=pr.curve(scores.class0 = test$Decision, weights.class0 = test$Bankrupt)$auc.integral
+  
+  #Miss rate
+  MISS=1-sum(diag(cm$table))/sum(cm$table)
+  
+    # Add AUC and PR AUC to the confusion matrix results
+  cm$byClass <- c(cm$byClass, AUC = roc_curve, PR_AUC = pr, MISS=MISS)
+  
+  return(cm)
+ 
+  })
+
+}
+
+
+
+cm2a_50 = myohl(test1[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                          "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                          "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                          "OhlsonX9.y.1.")])
+
+cm2a_60 = myohl(test2[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                          "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                          "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                          "OhlsonX9.y.1.")])
+
+cm2a_70 = myohl(test3[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                          "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                          "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                          "OhlsonX9.y.1.")])
+
+cm2a_80 = myohl(test4[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                          "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                          "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                          "OhlsonX9.y.1.")])
+
+cm2a_90 = myohl(test5[, c("Bankrupt", "OhlsonX1.y.1.", "OhlsonX2.y.1.", 
+                          "Alt1Ohls3.y.1.", "OhlsonX4.y.1.", "OhlsonX5.y.1.", 
+                          "OhlsonX6.y.1.", "OhlsonX7.y.1.", "OhlsonX8.y.1.", 
+                          "OhlsonX9.y.1.")])
+
+
+```
+
+### M2a Output
+
+```{r}
+
+mymat2a=rbind(cm2a_50$byClass,cm2a_60$byClass,cm2a_70$byClass,cm2a_80$byClass,cm2a_90$byClass)
+rownames(mymat2a)=c('50%', '60%', '70%', '80%' , '90%')
+myprint(round(mymat2a[, c(11, 5,6,7, 2,4, 12,13)],3))
+
+df1 <- confusion_matrix_to_df(cm2a_50)
+df2 <- confusion_matrix_to_df(cm2a_60)
+df3 <- confusion_matrix_to_df(cm2a_70)
+df4 <- confusion_matrix_to_df(cm2a_80)
+df5 <- confusion_matrix_to_df(cm2a_90)
+
+# Create individual plots
+M2aplot1 <- plot_confusion_matrix(df1, "M2a 50%")
+M2aplot2 <- plot_confusion_matrix(df2, "M2a 60%")
+M2aplot3 <- plot_confusion_matrix(df3, "M2a 70%")
+M2aplot4 <- plot_confusion_matrix(df4, "M2a 80%")
+M2aplot5 <- plot_confusion_matrix(df5, "M2a 90%")
+
+
+# Arrange the plots side by side
+grid.arrange(M2aplot1, M2aplot2, M2aplot3, M2aplot4, M2aplot5, ncol = 3)
+
+```
+
+## M3b:  Zmijewski Re-estimated
+
+```{r}
+
+train1$CA_CL=1/(train1$OhlsonX4.y.1.+.1)
+train2$CA_CL=1/(train2$OhlsonX4.y.1.+.1)
+train3$CA_CL=1/(train3$OhlsonX4.y.1.+.1)
+train4$CA_CL=1/(train4$OhlsonX4.y.1.+.1)
+train5$CA_CL=1/(train5$OhlsonX4.y.1.+.1)
+
+test1$CA_CL=1/(test1$OhlsonX4.y.1.+.1)
+test2$CA_CL=1/(test2$OhlsonX4.y.1.+.1)
+test3$CA_CL=1/(test3$OhlsonX4.y.1.+.1)
+test4$CA_CL=1/(test4$OhlsonX4.y.1.+.1)
+test5$CA_CL=1/(test5$OhlsonX4.y.1.+.1)
+
+
+print(colnames(test1[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")]))
+
+
+m3b_50 = myGLMfit(train1[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")],
+                  test1[,  c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+m3b_60 = myGLMfit(train2[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")],
+                  test2[,  c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+m3b_70 = myGLMfit(train3[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")],
+                  test2[,  c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+m3b_80 = myGLMfit(train4[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")],
+                  test2[,  c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+m3b_90 = myGLMfit(train5[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")],
+                  test5[,  c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+
+# Create a list of your m3b_* objects
+m3b_list <- list(m3b_50, m3b_60, m3b_70, m3b_80, m3b_90)
+
+# Create a list of the models
+m3b_modlist <- lapply(m3b_list, function(x) x$mod)
+
+# Extract the confusion_matrix from each object
+cm3b_list <- lapply(m3b_list, function(x) x$confusion_matrix)
+
+# Use do.call to pass the confusion matrices as arguments to the mymetrics function
+mymat3b <- do.call(mymetrics, cm3b_list)
+
+# And for the coefficients
+myCoefmat3b=do.call(mycoefs, m3b_list)
+
+#And for the outliers
+cooks_outliersm3b=outlength(m3b_50, m3b_60, m3b_70, m3b_80,m3b_90,6,1,6,2,4)
+
+#And for the coefficient tables
+m3b_coef_list<- lapply(seq_along(m3b_modlist), function(i) {
+  glm_summary(m3b_modlist[[i]])
+})
+
+names(m3b_coef_list) <- c("50%", "60%", "70%", "80%", "90%")
+
+temp=cbind(mymat3b[, c(11, 5,6,7, 2,4, 12,13,14)],myCoefmat3b)
+temp=as.data.frame(t(temp))
+
+```
+
+### M3b Output
+
+```{r}
+
+# Print Accuracy metrics & Coefficients
+myprint(temp)
+
+# Define the labels for each plot
+labels <- c("M3b 50%", "M3b 60%", "M3b 70%", "M3b 80%", "M3b 90%")
+
+#cm_list <- list(cm3b_50, cm3b_60, cm3b_70, cm3b_80, cm3b_90)
+
+# Apply the confusion_matrix_to_df and plot_confusion_matrix functions in sequence
+plot_list <- lapply(seq_along(cm3b_list), function(i) {
+  df <- confusion_matrix_to_df(cm3b_list[[i]])
+  plot_confusion_matrix(df, labels[i])
+})
+
+# Assign each plot to a specific variable if needed
+m3bplot1 <- plot_list[[1]]
+m3bplot2 <- plot_list[[2]]
+m3bplot3 <- plot_list[[3]]
+m3bplot4 <- plot_list[[4]]
+m3bplot5 <- plot_list[[5]]
+
+
+# Arrange the plots side by side
+grid.arrange(m3bplot1, m3bplot2, m3bplot3, m3bplot4, m3bplot5, ncol = 3)
+
+# Removed Outliers
+myprint(cooks_outliersm3b)
+
+# Print Coefficient Tables
+
+myprint(m3b_coef_list)
+
+```
+
+
+
+
+## M3a:  Zmijewski Original
+
+```{r}
+
+myzm <- function(test) {
+  
+  test[,4] <- 1/test[,4]  # Use position instead of name
+  
+  if (any(is.infinite(test[,4]))) {
+    test[,4][is.infinite(test[,4])] <- 5
+  }
+  
+  test$ZM <- -4.336 - 4.513*test[,2] + 5.679*test[,3] + 0.004*test[,4]
+  
+  test$Decision <- ifelse(test$ZM > 0.5, 0, 1) 
+  
+  # Convert to Probabilities
+  suppressWarnings({
+    cm <- caret::confusionMatrix(as.factor(test$Decision), as.factor(test[,1]), positive="1", mode = "prec_recall")
+    
+    # Calculate ROC AUC
+    roc_curve <- roc(test[,1], test$ZM)$auc
+    pr <- pr.curve(scores.class0 = test$Decision, weights.class0 = test[,1])$auc.integral
+    
+    # Miss rate
+    MISS <- 1 - sum(diag(cm$table))/sum(cm$table)
+    
+    # Add AUC and PR AUC to the confusion matrix results
+    cm$byClass <- c(cm$byClass, AUC = roc_curve, PR_AUC = pr, MISS=MISS)
+    
+    return(cm)
+  })
+}
+
+print(colnames(test1[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")]))
+
+
+cm3a_50 = myzm(test1[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+cm3a_60 = myzm(test2[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+cm3a_70 = myzm(test3[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+cm3a_80 = myzm(test4[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+cm3a_90 = myzm(test5[, c("Bankrupt", "OhlsonX6.y.1.", "OhlsonX2.y.1.", "CA_CL")])
+
+
+
+```
+
+### M3a Output
+
+```{r}
+
+mymat3a=rbind(cm3a_50$byClass,cm3a_60$byClass,cm3a_70$byClass,cm3a_80$byClass,cm3a_90$byClass)
+rownames(mymat3a)=c('50%', '60%', '70%', '80%' , '90%')
+myprint(round(mymat3a[, c(11, 5,6,7, 2,4, 12,13)],3))
+
+df1 <- confusion_matrix_to_df(cm3a_50)
+df2 <- confusion_matrix_to_df(cm3a_60)
+df3 <- confusion_matrix_to_df(cm3a_70)
+df4 <- confusion_matrix_to_df(cm3a_80)
+df5 <- confusion_matrix_to_df(cm3a_90)
+
+# Create individual plots
+M3aplot1 <- plot_confusion_matrix(df1, "M3a 50%")
+M3aplot2 <- plot_confusion_matrix(df2, "M3a 60%")
+M3aplot3 <- plot_confusion_matrix(df3, "M3a 70%")
+M3aplot4 <- plot_confusion_matrix(df4, "M3a 80%")
+M3aplot5 <- plot_confusion_matrix(df5, "M3a 90%")
+
+
+# Arrange the plots side by side
+grid.arrange(M3aplot1, M3aplot2, M3aplot3, M3aplot4, M3aplot5, ncol = 3)
+
+```
+
+
+## 3-Fold CV ENet VarSelect Replaced by Stepwise for Convergence
+
+### New Data
+
+```{r}
+
+
+bankrupt=bankrupt2
+
+
+```
+
+### Correlation Identification
+
+```{r}
+# Select all lagged variables from the bankrupt dataframe
+# Assuming columns 28-76 are lag1-lag2, 103-126 are changes, 152-154,160 are fixed
+all_lagged_vars <- c(
+  "AR_by_OpIncome.y.1.", "FB_Plus_OpInc_ByFB.y.1.", "PercentMedicaidDays.y.1.", 
+  "PercentMedicareDays.y.1.", "CurrentRatio.y.1.", "Debt2Equity.y.1.", 
+  "DaysSalesOutstanding.y.1.", "LaborCompRatio.y.1.", "OpProfitMargin.y.1.", 
+  "DaysCashOnHand.y.1.", "BedUtil.y.1.", "AdjPxDays.y.1.", "Alt1Ohls3.y.1.", 
+  "AltmanX2.y.1.", "AltmanX3.y.1.", "AltmanX4.y.1.", "OhlsonX1.y.1.", 
+  "OhlsonX2.y.1.", "OhlsonX4.y.1.", "OhlsonX6.y.1.", "OhlsonX7.y.1.", 
+  "OhlsonX9.y.1.", "OhlsonX5.y.1.", "OhlsonX8.y.1.", "AR_by_OpIncome.y.2.", 
+  "FB_Plus_OpInc_ByFB.y.2.", "PercentMedicaidDays.y.2.", "PercentMedicareDays.y.2.", 
+  "CurrentRatio.y.2.", "Debt2Equity.y.2.", "DaysSalesOutstanding.y.2.", 
+  "LaborCompRatio.y.2.", "OpProfitMargin.y.2.", "DaysCashOnHand.y.2.", 
+  "BedUtil.y.2.", "AdjPxDays.y.2.", "Alt1Ohls3.y.2.", "AltmanX2.y.2.", 
+  "AltmanX3.y.2.", "AltmanX4.y.2.", "OhlsonX1.y.2.", "OhlsonX2.y.2.", 
+  "OhlsonX4.y.2.", "OhlsonX6.y.2.", "OhlsonX7.y.2.", "OhlsonX9.y.2.", 
+  "OhlsonX5.y.2.", "OhlsonX8.y.2.", "AR_by_OpIncome.y.3.", "FB_Plus_OpInc_ByFB.y.3.", 
+  "PercentMedicaidDays.y.3.", "PercentMedicareDays.y.3.", "CurrentRatio.y.3.", 
+  "Debt2Equity.y.3.", "DaysSalesOutstanding.y.3.", "LaborCompRatio.y.3.", 
+  "OpProfitMargin.y.3.", "DaysCashOnHand.y.3.", "BedUtil.y.3.", "AdjPxDays.y.3.", 
+  "Alt1Ohls3.y.3.", "AltmanX2.y.3.", "AltmanX3.y.3.", "AltmanX4.y.3.", 
+  "OhlsonX1.y.3.", "OhlsonX2.y.3.", "OhlsonX4.y.3.", "OhlsonX6.y.3.", 
+  "OhlsonX7.y.3.", "OhlsonX9.y.3.", "OhlsonX5.y.3.", "OhlsonX8.y.3.", 
+  "AR_by_OpIncome.Delta.1.2.", "FB_Plus_OpInc_ByFB.Delta.1.2.", 
+  "PercentMedicaidDays.Delta.1.2.", "PercentMedicareDays.Delta.1.2.", 
+  "CurrentRatio.Delta.1.2.", "Debt2Equity.Delta.1.2.", "DaysSalesOutstanding.Delta.1.2.", 
+  "LaborCompRatio.Delta.1.2.", "OpProfitMargin.Delta.1.2.", "DaysCashOnHand.Delta.1.2.", 
+  "BedUtil.Delta.1.2.", "AdjPxDays.Delta.1.2.", "Alt1Ohls3.Delta.1.2.", 
+  "AltmanX2.Delta.1.2.", "AltmanX3.Delta.1.2.", "AltmanX4.Delta.1.2.", 
+  "OhlsonX1.Delta.1.2.", "OhlsonX2.Delta.1.2.", "OhlsonX4.Delta.1.2.", 
+  "OhlsonX6.Delta.1.2.", "OhlsonX7.Delta.1.2.", "OhlsonX9.Delta.1.2.", 
+  "OhlsonX5.Delta.1.2.", "OhlsonX8.Delta.1.2.", "AR_by_OpIncome.Delta2.3.", 
+  "FB_Plus_OpInc_ByFB.Delta2.3.", "PercentMedicaidDays.Delta2.3.", 
+  "PercentMedicareDays.Delta2.3.", "CurrentRatio.Delta2.3.", 
+  "Debt2Equity.Delta2.3.", "DaysSalesOutstanding.Delta2.3.", 
+  "LaborCompRatio.Delta2.3.", "OpProfitMargin.Delta2.3.", 
+  "DaysCashOnHand.Delta2.3.", "BedUtil.Delta2.3.", "AdjPxDays.Delta2.3.", 
+  "Alt1Ohls3.Delta2.3.", "AltmanX2.Delta2.3.", "AltmanX3.Delta2.3.", 
+  "AltmanX4.Delta2.3.", "OhlsonX1.Delta2.3.", "OhlsonX2.Delta2.3.", 
+  "OhlsonX4.Delta2.3.", "OhlsonX6.Delta2.3.", "OhlsonX7.Delta2.3.", 
+  "OhlsonX9.Delta2.3.", "OhlsonX5.Delta2.3.", "OhlsonX8.Delta2.3.", 
+  "Govt", "Urban", "ForProfit", "HC45"
+)
+
+lagged_data <- bankrupt[, all_lagged_vars]
+
+# Calculate correlation matrix
+cor_matrix <- cor(lagged_data, use = "complete.obs")
+
+# Find pairs with correlation >= 0.95
+high_cor_pairs <- which(abs(cor_matrix) >= 0.95 & cor_matrix != 1, arr.ind = TRUE)
+
+if(nrow(high_cor_pairs) > 0) {
+  # Create data frame of high correlation pairs
+  high_cor_df <- data.frame(
+    Var1 = rownames(cor_matrix)[high_cor_pairs[,1]],
+    Var2 = colnames(cor_matrix)[high_cor_pairs[,2]],
+    Correlation = cor_matrix[high_cor_pairs]
+  )
+  
+  # Remove duplicate pairs (A-B and B-A)
+  high_cor_df <- high_cor_df[high_cor_df$Var1 < high_cor_df$Var2, ]
+  
+  # Sort by absolute correlation
+  high_cor_df <- high_cor_df[order(abs(high_cor_df$Correlation), decreasing = TRUE), ]
+  
+  print("Variable pairs with correlation >= 0.95:")
+  print(high_cor_df)
+  
+  # Show count
+  print(paste("Total pairs with |r| >= 0.95:", nrow(high_cor_df)))
+  
+} else {
+  print("No variable pairs found with correlation >= 0.95")
+}
+
+# Also check correlations >= 0.90 for broader view
+high_cor_90 <- which(abs(cor_matrix) >= 0.90 & cor_matrix != 1, arr.ind = TRUE)
+if(nrow(high_cor_90) > 0) {
+  high_cor_90_df <- data.frame(
+    Var1 = rownames(cor_matrix)[high_cor_90[,1]],
+    Var2 = colnames(cor_matrix)[high_cor_90[,2]],
+    Correlation = cor_matrix[high_cor_90]
+  )
+  high_cor_90_df <- high_cor_90_df[high_cor_90_df$Var1 < high_cor_90_df$Var2, ]
+  high_cor_90_df <- high_cor_90_df[order(abs(high_cor_90_df$Correlation), decreasing = TRUE), ]
+  
+  print(paste("\nTotal pairs with |r| >= 0.90:", nrow(high_cor_90_df)))
+  print("Top 10 highest correlations >= 0.90:")
+  print(head(high_cor_90_df, 10))
+}
+```
+
+### Drop Collinear favoring Older Variables, Preferring Altman and Ohlson to other Metrics, Not favoring Delta Variables
+
+```{r}
+# Function to determine which variable to drop based on your priorities
+prioritize_variable_to_drop <- function(var1, var2, correlation) {
+  # Priority 1: Keep oldest timeframe (y.3. > y.2. > y.1. > current)
+  # Priority 2: Keep Altman/Ohlson over Delta
+  # Priority 3: Drop Delta if same timeframe
+  
+  get_time_priority <- function(var) {
+    if (grepl("\\.y\\.3\\.", var)) return(4)  # Oldest, highest priority
+    if (grepl("\\.y\\.2\\.", var)) return(3)
+    if (grepl("\\.y\\.1\\.", var)) return(2)
+    if (grepl("Delta", var)) return(0)        # Lowest priority
+    return(1)  # Current year
+  }
+  
+  time1 <- get_time_priority(var1)
+  time2 <- get_time_priority(var2)
+  
+  # If different time priorities, drop the one with lower time priority
+  if (time1 != time2) {
+    return(if (time1 < time2) var1 else var2)
+  }
+  
+  # If same time priority, prefer Altman/Ohlson over Delta
+  is_delta1 <- grepl("Delta", var1)
+  is_delta2 <- grepl("Delta", var2)
+  
+  if (is_delta1 && !is_delta2) return(var1)
+  if (is_delta2 && !is_delta1) return(var2)
+  
+  # If both Delta or both non-Delta, drop first alphabetically (arbitrary tiebreaker)
+  return(if (var1 < var2) var1 else var2)
+}
+
+# Apply to all correlations >= 0.95
+cor_matrix <- cor(lagged_data, use = "complete.obs")
+
+high_cor_pairs <- which(abs(cor_matrix) >= 0.90 & cor_matrix != 1, arr.ind = TRUE)
+high_cor_df <- data.frame(
+  Var1 = rownames(cor_matrix)[high_cor_pairs[,1]],
+  Var2 = colnames(cor_matrix)[high_cor_pairs[,2]],
+  Correlation = cor_matrix[high_cor_pairs]
+)
+high_cor_df <- high_cor_df[high_cor_df$Var1 < high_cor_df$Var2, ]
+
+# Determine which variables to drop
+variables_to_drop <- sapply(1:nrow(high_cor_df), function(i) {
+  prioritize_variable_to_drop(high_cor_df$Var1[i], high_cor_df$Var2[i], high_cor_df$Correlation[i])
+})
+
+# Remove duplicates and create final drop list
+final_drop_list <- unique(variables_to_drop)
+print("Variables to drop:")
+print(final_drop_list)
+
+# Apply the drops
+bankrupt <- bankrupt[, !names(bankrupt) %in% final_drop_list]
+
+# Calculate correlation matrix
+cor_matrix <- cor(lagged_data, use = "complete.obs")
+
+high_cor_90 <- which(abs(cor_matrix) >= 0.90 & cor_matrix != 1, arr.ind = TRUE)
+if(nrow(high_cor_90) > 0) {
+  high_cor_90_df <- data.frame(
+    Var1 = rownames(cor_matrix)[high_cor_90[,1]],
+    Var2 = colnames(cor_matrix)[high_cor_90[,2]],
+    Correlation = cor_matrix[high_cor_90]
+  )
+  high_cor_90_df <- high_cor_90_df[high_cor_90_df$Var1 < high_cor_90_df$Var2, ]
+  high_cor_90_df <- high_cor_90_df[order(abs(high_cor_90_df$Correlation), decreasing = TRUE), ]
+  
+  print(paste("\nTotal pairs with |r| >= 0.90:", nrow(high_cor_90_df)))
+  print("Top 10 highest correlations >= 0.90:")
+  print(head(high_cor_90_df, 10))
+}
+print(colnames(bankrupt))
+print(ncol(bankrupt))
+```
+
+### Train/Test Split
+
+```{r}
+
+
+set.seed(1234)
+
+
+
+# Step 2: Create splits
+data_sets1 <- list(
+  set11 = create_splits(0.5),  # 50% test
+  set21 = create_splits(0.4),  # 40% test  
+  set31 = create_splits(0.3),  # 30% test
+  set41 = create_splits(0.2),  # 20% test
+  set51 = create_splits(0.1)   # 10% test
+)
+
+# Step 3: Extract consistent train/test sets
+train1 <- data_sets1$set11$train; test1 <- data_sets1$set11$test
+train2 <- data_sets1$set21$train; test2 <- data_sets1$set21$test
+train3 <- data_sets1$set31$train; test3 <- data_sets1$set31$test
+train4 <- data_sets1$set41$train; test4 <- data_sets1$set41$test
+train5 <- data_sets1$set51$train; test5 <- data_sets1$set51$test
+
+
+```
+
+###MWMOTE
+
+```{r}
+myrebalance <- function(x, n) {
+  # Force Bankrupt into a clean factor vector
+  x$Bankrupt <- as.factor(as.character(x$Bankrupt))
+  
+  # Drop unused levels, just in case
+  x$Bankrupt <- droplevels(x$Bankrupt)
+  
+  # Make sure mwmote sees a data.frame, not tibble quirks
+  x <- as.data.frame(x)
+  
+  # Compute how many synthetic samples to generate
+  n_to_add <- n * (table(x$Bankrupt)[1] - table(x$Bankrupt)[2])
+  
+  tmp1 <- mwmote(
+    x,
+    numInstances = n_to_add,
+    classAttr   = "Bankrupt",
+    kNoisy      = 5,
+    kMajority   = 7,
+    threshold   = 0.6
+  )
+  
+  rbind(x, tmp1)
+}
+
+
+
+train1 <- myrebalance_smote(t1, 1)
+train2 <- myrebalance(t2, 1)
+train3 <- myrebalance(t3, 1)
+train4 <- myrebalance(t4, 1)
+train5 <- myrebalance(t5, 1)
+
+# Test sets remain unchanged
+test1 <- data_sets$set1$test
+test2 <- data_sets$set2$test
+test3 <- data_sets$set3$test
+test4 <- data_sets$set4$test
+test5 <- data_sets$set5$test
+```
+
+
+###CV
+
+```{r}
+
+library(glmnet)
+library(caret)
+library(doParallel)
+library(dplyr)
+
+
+logistic_elasticnet_cv <- function(train_set, k_folds = 5, top_n = 15) {
+  # Response as numeric 0/1
+  y <- as.numeric(as.character(train_set$Bankrupt))
+  
+  # Predictors as numeric matrix
+  x <- as.matrix(train_set[, setdiff(names(train_set), "Bankrupt")])
+  x <- apply(x, 2, as.numeric)  # ensure all numeric
+  
+  # Cross-validated elastic net
+  fit <- cv.glmnet(
+    x, y,
+    family = "binomial",
+    alpha = 0.5,        # elastic net balance
+    nfolds = k_folds,
+    type.measure = "class",
+    lambda.min.ratio = 0.1,   # skip tiny lambdas
+    nlambda = 40,
+    maxit = 500
+  )
+  
+  # Final model
+    final_model <- glmnet(
+    x, y,
+    family = "binomial",
+    alpha = 0.5,
+    lambda = fit$lambda.min,
+    maxit = 500
+  )
+  
+  # Extract selected variables
+  coefs <- as.vector(coef(final_model))[-1]
+  names(coefs) <- colnames(x)
+  non_zero <- which(coefs != 0)
+  if (length(non_zero) > 0) {
+    selected_vars <- head(names(coefs[non_zero][order(abs(coefs[non_zero]), decreasing = TRUE)]), top_n)
+  } else {
+    selected_vars <- character(0)
+  }
+  
+  return(list(
+    selected_variables = selected_vars,
+    best_lambda = fit$lambda.min
+  ))
+}
+
+
+# Parallel backend
+cl <- makeCluster(detectCores() - 1)
+registerDoParallel(cl)
+
+# Run elastic net with full lagged predictor set
+result1 <- logistic_elasticnet_cv(train1)
+result2 <- logistic_elasticnet_cv(train2)
+result3 <- logistic_elasticnet_cv(train3)
+result4 <- logistic_elasticnet_cv(train4)
+result5 <- logistic_elasticnet_cv(train5)
+
+stopCluster(cl)
+
+# Final results using only predictive (lagged) variables
+mydf_final <- cbind(
+  sort(result1$selected_variables),
+  sort(result2$selected_variables),
+  sort(result3$selected_variables),
+  sort(result4$selected_variables),
+  sort(result5$selected_variables)
+)
+
+colnames(mydf_final) <- c("50", "60", "70", "80", "90")
+
+print("Final Predictive Model Variables (Lagged Only):")
+myprint(mydf_final)
+
+
+```
+
+## Results
+
+```{r}
+# Collect selected variables from all Stage 2 final runs
+final_all_selected <- list(
+  result1$selected_variables,
+  result2$selected_variables,
+  result3$selected_variables,
+  result4$selected_variables,
+  result5$selected_variables
+)
+
+
+# Flatten into one vector and count votes for final results
+final_votes <- table(unlist(final_all_selected))
+final_votes_df <- as.data.frame(final_votes)
+colnames(final_votes_df) <- c("Variable", "Votes")
+final_votes_df <- final_votes_df[order(-final_votes_df$Votes, final_votes_df$Variable), ]
+
+all_selected <- list(
+  result1$selected_variables,
+  result2$selected_variables,
+  result3$selected_variables,
+  result4$selected_variables,
+  result5$selected_variables
+)
+
+votes <- table(unlist(all_selected))
+votes_df <- as.data.frame(votes)
+colnames(votes_df) <- c("Variable", "Votes")
+votes_df <- votes_df[order(-votes_df$Votes, votes_df$Variable), ]
+
+# Display all results
+library(knitr)
+kable(final_votes_df, caption = "Variable Selection Votes Across 5 Models")
+
+```
+
+
+## M4a:BKFSST
+
+```{r}
+# Full voted variable list
+final_vars_full <- c(
+  "Bankrupt", 
+  "ForProfit", "HC45", "BedUtil.y.3.", "LaborCompRatio.y.2.", "OhlsonX9.y.3.",
+  "BedUtil.y.1.", "Govt", "OhlsonX1.y.1.", "OhlsonX1.y.3.", 
+  "OhlsonX8.y.2.", "OhlsonX9.Delta2.3."
+)
+
+# Fit models
+m4a_50 <- myGLMfit(train1[, final_vars_full], test1[, final_vars_full])
+m4a_60 <- myGLMfit(train2[, final_vars_full], test2[, final_vars_full])
+m4a_70 <- myGLMfit(train3[, final_vars_full], test3[, final_vars_full])
+m4a_80 <- myGLMfit(train4[, final_vars_full], test4[, final_vars_full])
+m4a_90 <- myGLMfit(train5[, final_vars_full], test5[, final_vars_full])
+
+# Collect models into a list
+m4a_list <- list(m4a_50, m4a_60, m4a_70, m4a_80, m4a_90)
+
+# Extract model objects
+m4a_modlist <- lapply(m4a_list, function(x) x$mod)
+
+# Confusion matrices
+cm4a_list <- lapply(m4a_list, function(x) x$confusion_matrix)
+
+# Metrics and coefs
+mymat4a     <- do.call(mymetrics, cm4a_list)
+myCoefmat4a <- do.call(mycoefs, m4a_list)
+
+# Outliers
+cooks_outliersm4a <- outlength(m4a_50, m4a_60, m4a_70, m4a_80, m4a_90, 8, 4, 0, 0, 0)
+
+# Coefficient tables
+m4a_coef_list <- lapply(seq_along(m4a_modlist), function(i) {
+  glm_summary(m4a_modlist[[i]])
+})
+names(m4a_coef_list) <- c("50%", "60%", "70%", "80%", "90%")
+
+# Combine metrics + coefs
+temp <- cbind(mymat4a[, c(11, 5, 6, 7, 2, 4, 12, 13, 14)], myCoefmat4a)
+temp <- as.data.frame(t(temp))
+
+
+```
+
+
+### M4a Output
+
+```{r}
+
+
+# Print Accuracy metrics & Coefficients
+myprint(temp)
+
+# Define the labels for each plot
+labels <- c("M4a 50%", "M4a 60%", "M4a 70%", "M4a 80%", "M4a 90%")
+
+#cm_list <- list(cm4a_50, cm4a_60, cm4a_70, cm4a_80, cm4a_90)
+
+# Apply the confusion_matrix_to_df and plot_confusion_matrix functions in sequence
+plot_list <- lapply(seq_along(cm4a_list), function(i) {
+  df <- confusion_matrix_to_df(cm4a_list[[i]])
+  plot_confusion_matrix(df, labels[i])
+})
+
+# Assign each plot to a specific variable if needed
+m4aplot1 <- plot_list[[1]]
+m4aplot2 <- plot_list[[2]]
+m4aplot3 <- plot_list[[3]]
+m4aplot4 <- plot_list[[4]]
+m4aplot5 <- plot_list[[5]]
+
+
+# Arrange the plots side by side
+grid.arrange(m4aplot1, m4aplot2, m4aplot3, m4aplot4, m4aplot5, ncol = 3)
+
+# Removed Outliers
+myprint(cooks_outliersm4a)
+
+# Print Coefficient Tables
+
+myprint(m4a_coef_list)
+
+
+
+
+
+
+```
+
+
+
+
+## M4b BRKFSST
+
+```{r}
+
+# Initially higher repetitions to verify convergence...
+# Now, only one repetition with starting weights IVO optimal weights.
+# Speeds up knitting
+
+# Variables you want in the perceptron
+final_vars_full <- c(
+  "Bankrupt", 
+  "ForProfit", "HC45", "BedUtil.y.3.", "LaborCompRatio.y.2.", "OhlsonX9.y.3.",
+  "BedUtil.y.1.", "Govt", "OhlsonX1.y.1.", "OhlsonX1.y.3.", 
+  "OhlsonX8.y.2.", "OhlsonX9.Delta2.3."
+)
+
+# Function to scale predictors while keeping Bankrupt intact
+scale_for_perceptron <- function(df, vars) {
+  df_sub <- df[, vars, drop = FALSE]
+  
+  # Convert Bankrupt to numeric (0/1)
+  y <- as.numeric(as.character(df_sub$Bankrupt))
+  
+  # Scale predictors only
+  X <- df_sub[, setdiff(vars, "Bankrupt"), drop = FALSE]
+  X_scaled <- scale(X)
+  
+  # Return as data frame with Bankrupt first
+  result <- data.frame(Bankrupt = y, X_scaled)
+  return(result)
+}
+
+# Build all scaled train/test sets in one shot
+btrain1 <- scale_for_perceptron(train1, final_vars_full)
+btest1  <- scale_for_perceptron(test1,  final_vars_full)
+
+btrain2 <- scale_for_perceptron(train2, final_vars_full)
+btest2  <- scale_for_perceptron(test2,  final_vars_full)
+
+btrain3 <- scale_for_perceptron(train3, final_vars_full)
+btest3  <- scale_for_perceptron(test3,  final_vars_full)
+
+btrain4 <- scale_for_perceptron(train4, final_vars_full)
+btest4  <- scale_for_perceptron(test4,  final_vars_full)
+
+btrain5 <- scale_for_perceptron(train5, final_vars_full)
+btest5  <- scale_for_perceptron(test5,  final_vars_full)
+
+
+m4b_50 <- myPerceptronFit(btrain1,btest1)
+m4b_60 <- myPerceptronFit(btrain2,btest2)
+m4b_70 <- myPerceptronFit(btrain3,btest3)
+m4b_80 <- myPerceptronFit(btrain4,btest4)
+m4b_90 <- myPerceptronFit(btrain5,btest5)
+
+cm4b_50 = m4b_50$confusion_matrix
+cm4b_60 = m4b_60$confusion_matrix
+cm4b_70 = m4b_70$confusion_matrix
+cm4b_80 = m4b_80$confusion_matrix
+cm4b_90 = m4b_90$confusion_matrix
+
+mymat4b=rbind(cm4b_50$byClass,cm4b_60$byClass,cm4b_70$byClass,cm4b_80$byClass, cm4b_90$byClass)
+colnames(mymat4b)=names(cm4b_50$byClass)
+rownames(mymat4b)=c('50%', '60%', '70%', '80%', '90%')
+
+myCoefmat4b=rbind(
+                  m4b_50$coefficients$weight,
+                  m4b_60$coefficients$weight,
+                  m4b_70$coefficients$weight,
+                  m4b_80$coefficients$weight,
+                  m4b_90$coefficients$weight )
+rownames(myCoefmat4b)=c('50%', '60%', '70%', '80%', '90%')
+colnames(myCoefmat4b)=m4b_50$coefficients$variable
+
+
+temp=cbind(mymat4b[, c(11, 5,6,7, 2,4, 12,13,14)],myCoefmat4b)
+temp=as.data.frame(t(temp))
+
+```
+
+
+### M4b Output
+
+```{r}
+
+# Print Accuracy metrics & Coefficients
+myprint(temp)
+
+df1 <- confusion_matrix_to_df(cm4b_50)
+df2 <- confusion_matrix_to_df(cm4b_60)
+df3 <- confusion_matrix_to_df(cm4b_70)
+df4 <- confusion_matrix_to_df(cm4b_80)
+df5 <- confusion_matrix_to_df(cm4b_90)
+
+# Create individual plots
+pdf(NULL)
+M4bplot1 <- plot_confusion_matrix(df1, "M4b 50%")
+M4bplot2 <- plot_confusion_matrix(df2, "M4b 60%")
+M4bplot3 <- plot_confusion_matrix(df3, "M4b 70%")
+M4bplot4 <- plot_confusion_matrix(df4, "M4b 80%")
+M4bplot5 <- plot_confusion_matrix(df5, "M4b 90%")
+dev.off()
+
+
+# Arrange the plots side by side
+grid.arrange(M4bplot1, M4bplot2, M4bplot3, M4bplot4, M4bplot5, ncol = 3)
+
+
+```
+
+## M4c BRKFSST
+
+```{r}
+
+m4c_50 <- mySVMFit(btrain1,btest1)
+m4c_60 <- mySVMFit(btrain2,btest2)
+m4c_70 <- mySVMFit(btrain3,btest3)
+m4c_80 <- mySVMFit(btrain4,btest4)
+m4c_90 <- mySVMFit(btrain5,btest5)
+
+cm4c_50 = m4b_50$confusion_matrix
+cm4c_60 = m4b_60$confusion_matrix
+cm4c_70 = m4b_70$confusion_matrix
+cm4c_80 = m4b_80$confusion_matrix
+cm4c_90 = m4b_90$confusion_matrix
+
+mymat4c=rbind(cm4c_50$byClass,cm4c_60$byClass,cm4c_70$byClass,cm4c_80$byClass, cm4c_90$byClass)
+colnames(mymat4c)=names(cm4c_50$byClass)
+rownames(mymat4c)=c('50%', '60%', '70%', '80%', '90%')
+
+myCoefmat4c=rbind(m4c_50$coefficients,m4c_60$coefficients,m4c_70$coefficients,m4c_80$coefficients,m4c_90$coefficients )
+rownames(myCoefmat4c)=c('50%', '60%', '70%', '80%', '90%')
+
+temp=cbind(mymat4c[, c(11, 5,6,7, 2,4, 12,13,14)],myCoefmat4c)
+temp=as.data.frame(t(temp))
+
+
+
+```
+### M4c Output
+
+```{r}
+
+# Print Accuracy metrics & Coefficients
+myprint(temp)
+
+df1 <- confusion_matrix_to_df(cm4c_50)
+df2 <- confusion_matrix_to_df(cm4c_60)
+df3 <- confusion_matrix_to_df(cm4c_70)
+df4 <- confusion_matrix_to_df(cm4c_80)
+df5 <- confusion_matrix_to_df(cm4c_90)
+
+# Create individual plots
+M4cplot1 <- plot_confusion_matrix(df1, "M4c 50%")
+M4cplot2 <- plot_confusion_matrix(df2, "M4c 60%")
+M4cplot3 <- plot_confusion_matrix(df3, "M4c 70%")
+M4cplot4 <- plot_confusion_matrix(df4, "M4c 80%")
+M4cplot5 <- plot_confusion_matrix(df5, "M4c 90%")
+
+
+# Arrange the plots side by side
+grid.arrange(M4cplot1, M4cplot2, M4cplot3, M4cplot4, M4cplot5, ncol = 3)
+
+```
+
+## M4d BRKFSST
+
+Unique Variable Decision Tree (UVDT)
+
+```{r}
+
+m4d_50<- fit_decision_tree(btrain1, btest1)
+m4d_60<- fit_decision_tree(btrain2, btest2)
+m4d_70<- fit_decision_tree(btrain3, btest3)
+m4d_80 <- fit_decision_tree(btrain4, btest4)
+m4d_90<- fit_decision_tree(btrain5, btest5)
+
+cm4d_50 = m4d_50$confusion_matrix
+cm4d_60 = m4d_60$confusion_matrix
+cm4d_70 = m4d_70$confusion_matrix
+cm4d_80 = m4d_80$confusion_matrix
+cm4d_90 = m4d_90$confusion_matrix
+
+mymat4d=rbind(cm4d_50$byClass,cm4d_60$byClass,cm4d_70$byClass,cm4d_80$byClass, cm4d_90$byClass)
+rownames(mymat4d)=c('50%', '60%', '70%', '80%', '90%')
+colnames(mymat4d)=names(cm4d_50$byClass)
+
+
+
+
+```
+
+
+### M4d Output
+
+```{r}
+
+myprint(t(mymat4d))
+
+rpart.plot(m4d_50$model, type=5, extra=2)
+rpart.plot(m4d_60$model, type=5, extra=2)
+rpart.plot(m4d_70$model, type=5, extra=2)
+rpart.plot(m4d_80$model, type=5, extra=2)
+rpart.plot(m4d_90$model, type=5, extra=2)
+
+
+df1 <- confusion_matrix_to_df(cm4d_50)
+df2 <- confusion_matrix_to_df(cm4d_60)
+df3 <- confusion_matrix_to_df(cm4d_70)
+df4 <- confusion_matrix_to_df(cm4d_80)
+df5 <- confusion_matrix_to_df(cm4d_90)
+
+# Create individual plots
+M4dplot1 <- plot_confusion_matrix(df1, "M4d 50%")
+M4dplot2 <- plot_confusion_matrix(df2, "M4d 60%")
+M4dplot3 <- plot_confusion_matrix(df3, "M4d 70%")
+M4dplot4 <- plot_confusion_matrix(df4, "M4d 80%")
+M4dplot5 <- plot_confusion_matrix(df5, "M4d 90%")
+
+
+# Arrange the plots side by side
+grid.arrange(M4dplot1, M4dplot2, M4dplot3, M4dplot4, M4dplot5, ncol = 3)
+
+
+```
+
+
+
+
+## COVID Excursion
+
+
+```{r}
+
+testdata=bankrupt[bankrupt$Year>2018,]
+traindata=bankrupt[bankrupt$Year<=2018,]
+
+cov <- function(mod, train, test) {
+  # Predict
+  test$Decision <- predict(mod, test, type = 'response')
+  test$Decision2 <- as.factor(ifelse(test$Decision < .5, 0, 1))
+  
+  # Confusion Matrix
+  cm <- caret::confusionMatrix(as.factor(test$Decision2), as.factor(test$Bankrupt), positive = "1", mode = "prec_recall")
+  
+  # Calculate ROC AUC
+  roc_curve <- roc(test$Bankrupt, test$Decision)
+  auc_value <- auc(roc_curve)
+  
+  # Calculate PR AUC
+  fg <- test$Decision[test$Bankrupt == 1]
+  bg <- test$Decision[test$Bankrupt == 0]
+  pr_curve <- pr.curve(scores.class0 = fg, scores.class1 = bg, curve = TRUE)
+  pr_auc_value <- pr_curve$auc.integral
+  
+  # Miss rate
+  miss <- 1 - sum(diag(cm$table)) / sum(cm$table)
+  
+  # Add AUC, PR_AUC, and MISS to the confusion matrix results
+  cm$byClass <- c(cm$byClass, AUC = auc_value, PR_AUC = pr_auc_value, MISS = miss)
+  
+  return(cm)
+}
+
+# Generate the cov matrices
+cov1 <- cov(m4a_50$mod, traindata, testdata)
+cov2 <- cov(m4a_60$mod, traindata, testdata)
+cov3 <- cov(m4a_70$mod, traindata, testdata)
+cov4 <- cov(m4a_80$mod, traindata, testdata)
+cov5 <- cov(m4a_90$mod, traindata, testdata)
+
+# Bind the results into a matrix
+covmat <- rbind(cov1$byClass, cov2$byClass, cov3$byClass, cov4$byClass, cov5$byClass)
+rownames(covmat) <- c('50%', '60%', '70%', '80%', '90%')
+
+# Select and print the desired columns
+myprint(t(covmat[, c(11, 5,6,7, 2,4, 12,13,14)]))
+
+df1 <- confusion_matrix_to_df(cov1)
+df2 <- confusion_matrix_to_df(cov2)
+df3 <- confusion_matrix_to_df(cov3)
+df4 <- confusion_matrix_to_df(cov4)
+df5 <- confusion_matrix_to_df(cov5)
+
+# Create individual plots
+cov1 <- plot_confusion_matrix(df1, "COVID 50%")
+cov2 <- plot_confusion_matrix(df2, "COVID 60%")
+cov3 <- plot_confusion_matrix(df3, "COVID 70%")
+cov4 <- plot_confusion_matrix(df4, "COVID 80%")
+cov5 <- plot_confusion_matrix(df5, "COVID 90%")
+
+
+# Arrange the plots side by side
+grid.arrange(cov1,cov2,cov3,cov4,cov5, ncol = 3)
+
+
+```
+
+
+
+## Two-Lag Excursion
+
+```{r}
+
+bankrupt3=bankrupt0
+# Explicit Delta2.3 variables
+delta_vars <- c(
+  "AR_by_OpIncome.Delta2.3.", "FB_Plus_OpInc_ByFB.Delta2.3.", 
+  "PercentMedicaidDays.Delta2.3.", "PercentMedicareDays.Delta2.3.", 
+  "CurrentRatio.Delta2.3.", "Debt2Equity.Delta2.3.", 
+  "DaysSalesOutstanding.Delta2.3.", "LaborCompRatio.Delta2.3.", 
+  "OpProfitMargin.Delta2.3.", "DaysCashOnHand.Delta2.3.", 
+  "BedUtil.Delta2.3.", "AdjPxDays.Delta2.3.", "Alt1Ohls3.Delta2.3.", 
+  "AltmanX2.Delta2.3.", "AltmanX3.Delta2.3.", "AltmanX4.Delta2.3.", 
+  "OhlsonX1.Delta2.3.", "OhlsonX2.Delta2.3.", "OhlsonX4.Delta2.3.", 
+  "OhlsonX6.Delta2.3.", "OhlsonX7.Delta2.3.", "OhlsonX9.Delta2.3.", 
+  "OhlsonX5.Delta2.3.", "OhlsonX8.Delta2.3."
+)
+
+# Variables ending in .y.2. or .y.3.
+y2_y3_vars <- grep("\\.y\\.[23]\\.$", colnames(bankrupt3), value = TRUE)
+
+# Combine everything with Govt + Bankrupt
+bankrupt3 <- c("Bankrupt", y2_y3_vars, delta_vars, "Govt")
+
+bankrupt3
+
+# Calculate correlation matrix
+cor_matrix <- cor(lagged_data, use = "complete.obs")
+
+# Find pairs with correlation >= 0.95
+high_cor_pairs <- which(abs(cor_matrix) >= 0.95 & cor_matrix != 1, arr.ind = TRUE)
+
+if(nrow(high_cor_pairs) > 0) {
+  # Create data frame of high correlation pairs
+  high_cor_df <- data.frame(
+    Var1 = rownames(cor_matrix)[high_cor_pairs[,1]],
+    Var2 = colnames(cor_matrix)[high_cor_pairs[,2]],
+    Correlation = cor_matrix[high_cor_pairs]
+  )
+  
+  # Remove duplicate pairs (A-B and B-A)
+  high_cor_df <- high_cor_df[high_cor_df$Var1 < high_cor_df$Var2, ]
+  
+  # Sort by absolute correlation
+  high_cor_df <- high_cor_df[order(abs(high_cor_df$Correlation), decreasing = TRUE), ]
+  
+  print("Variable pairs with correlation >= 0.95:")
+  print(high_cor_df)
+  
+  # Show count
+  print(paste("Total pairs with |r| >= 0.95:", nrow(high_cor_df)))
+  
+} else {
+  print("No variable pairs found with correlation >= 0.95")
+}
+
+# Also check correlations >= 0.90 for broader view
+high_cor_90 <- which(abs(cor_matrix) >= 0.90 & cor_matrix != 1, arr.ind = TRUE)
+if(nrow(high_cor_90) > 0) {
+  high_cor_90_df <- data.frame(
+    Var1 = rownames(cor_matrix)[high_cor_90[,1]],
+    Var2 = colnames(cor_matrix)[high_cor_90[,2]],
+    Correlation = cor_matrix[high_cor_90]
+  )
+  high_cor_90_df <- high_cor_90_df[high_cor_90_df$Var1 < high_cor_90_df$Var2, ]
+  high_cor_90_df <- high_cor_90_df[order(abs(high_cor_90_df$Correlation), decreasing = TRUE), ]
+  
+  print(paste("\nTotal pairs with |r| >= 0.90:", nrow(high_cor_90_df)))
+  print("Top 10 highest correlations >= 0.90:")
+  print(head(high_cor_90_df, 10))
+}
+
+# Function to determine which variable to drop based on your priorities
+prioritize_variable_to_drop <- function(var1, var2, correlation) {
+  # Priority 1: Keep oldest timeframe (y.3. > y.2. > y.1. > current)
+  # Priority 2: Keep Altman/Ohlson over Delta
+  # Priority 3: Drop Delta if same timeframe
+  
+  get_time_priority <- function(var) {
+    if (grepl("\\.y\\.3\\.", var)) return(4)  # Oldest, highest priority
+    if (grepl("\\.y\\.2\\.", var)) return(3)
+    if (grepl("\\.y\\.1\\.", var)) return(2)
+    if (grepl("Delta", var)) return(0)        # Lowest priority
+    return(1)  # Current year
+  }
+  
+  time1 <- get_time_priority(var1)
+  time2 <- get_time_priority(var2)
+  
+  # If different time priorities, drop the one with lower time priority
+  if (time1 != time2) {
+    return(if (time1 < time2) var1 else var2)
+  }
+  
+  # If same time priority, prefer Altman/Ohlson over Delta
+  is_delta1 <- grepl("Delta", var1)
+  is_delta2 <- grepl("Delta", var2)
+  
+  if (is_delta1 && !is_delta2) return(var1)
+  if (is_delta2 && !is_delta1) return(var2)
+  
+  # If both Delta or both non-Delta, drop first alphabetically (arbitrary tiebreaker)
+  return(if (var1 < var2) var1 else var2)
+}
+
+# Apply to all correlations >= 0.95
+cor_matrix <- cor(lagged_data, use = "complete.obs")
+
+high_cor_pairs <- which(abs(cor_matrix) >= 0.90 & cor_matrix != 1, arr.ind = TRUE)
+high_cor_df <- data.frame(
+  Var1 = rownames(cor_matrix)[high_cor_pairs[,1]],
+  Var2 = colnames(cor_matrix)[high_cor_pairs[,2]],
+  Correlation = cor_matrix[high_cor_pairs]
+)
+high_cor_df <- high_cor_df[high_cor_df$Var1 < high_cor_df$Var2, ]
+
+# Determine which variables to drop
+variables_to_drop <- sapply(1:nrow(high_cor_df), function(i) {
+  prioritize_variable_to_drop(high_cor_df$Var1[i], high_cor_df$Var2[i], high_cor_df$Correlation[i])
+})
+
+# Remove duplicates and create final drop list
+final_drop_list <- unique(variables_to_drop)
+print("Variables to drop:")
+print(final_drop_list)
+
+# Apply the drops
+bankrupt3 <- bankrupt3[, !names(bankrupt3) %in% final_drop_list]
+
+# Calculate correlation matrix
+cor_matrix <- cor(lagged_data, use = "complete.obs")
+
+high_cor_90 <- which(abs(cor_matrix) >= 0.90 & cor_matrix != 1, arr.ind = TRUE)
+if(nrow(high_cor_90) > 0) {
+  high_cor_90_df <- data.frame(
+    Var1 = rownames(cor_matrix)[high_cor_90[,1]],
+    Var2 = colnames(cor_matrix)[high_cor_90[,2]],
+    Correlation = cor_matrix[high_cor_90]
+  )
+  high_cor_90_df <- high_cor_90_df[high_cor_90_df$Var1 < high_cor_90_df$Var2, ]
+  high_cor_90_df <- high_cor_90_df[order(abs(high_cor_90_df$Correlation), decreasing = TRUE), ]
+  
+  print(paste("\nTotal pairs with |r| >= 0.90:", nrow(high_cor_90_df)))
+  print("Top 10 highest correlations >= 0.90:")
+  print(head(high_cor_90_df, 10))
+}
+print(colnames(bankrupt3))
+print(ncol(bankrupt3))
+
+set.seed(1234)
+
+
+
+# Step 2: Create splits
+data_sets1 <- list(
+  set11 = create_splits(0.5),  # 50% test
+  set21 = create_splits(0.4),  # 40% test  
+  set31 = create_splits(0.3),  # 30% test
+  set41 = create_splits(0.2),  # 20% test
+  set51 = create_splits(0.1)   # 10% test
+)
+
+# Step 3: Extract consistent train/test sets
+train1 <- data_sets1$set11$train; test1 <- data_sets1$set11$test
+train2 <- data_sets1$set21$train; test2 <- data_sets1$set21$test
+train3 <- data_sets1$set31$train; test3 <- data_sets1$set31$test
+train4 <- data_sets1$set41$train; test4 <- data_sets1$set41$test
+train5 <- data_sets1$set51$train; test5 <- data_sets1$set51$test
+
+myrebalance <- function(x, n) {
+  # Force Bankrupt into a clean factor vector
+  x$Bankrupt <- as.factor(as.character(x$Bankrupt))
+  
+  # Drop unused levels, just in case
+  x$Bankrupt <- droplevels(x$Bankrupt)
+  
+  # Make sure mwmote sees a data.frame, not tibble quirks
+  x <- as.data.frame(x)
+  
+  # Compute how many synthetic samples to generate
+  n_to_add <- n * (table(x$Bankrupt)[1] - table(x$Bankrupt)[2])
+  
+  tmp1 <- mwmote(
+    x,
+    numInstances = n_to_add,
+    classAttr   = "Bankrupt",
+    kNoisy      = 5,
+    kMajority   = 7,
+    threshold   = 0.6
+  )
+  
+  rbind(x, tmp1)
+}
+
+
+
+train1 <- myrebalance_smote(t1, 1)
+train2 <- myrebalance(t2, 1)
+train3 <- myrebalance(t3, 1)
+train4 <- myrebalance(t4, 1)
+train5 <- myrebalance(t5, 1)
+
+# Test sets remain unchanged
+test1 <- data_sets$set1$test
+test2 <- data_sets$set2$test
+test3 <- data_sets$set3$test
+test4 <- data_sets$set4$test
+test5 <- data_sets$set5$test
+
+```
+
+
+```{r}
+
+
+
+btrain1=train1[,c(1, 27:28, 59:81)]
+btrain2=train2[,c(1, 27:28, 59:81)]
+btrain3=train3[,c(1, 27:28, 59:81)]
+btrain4=train4[,c(1, 27:28, 59:81)]
+btrain5=train5[,c(1, 27:28, 59:81)]
+
+btest1=test1[,c(1,27:28, 59:81)]
+btest2=test2[,c(1,27:28, 59:81)]
+btest3=test3[,c(1,27:28, 59:81)]
+btest4=test4[,c(1,27:28, 59:81)]
+btest5=test5[,c(1,27:28, 59:81)]
+
+
+
+e1a_50=myGLMfit(btrain1,btest1)
+e1a_60=myGLMfit(btrain2,btest2)
+e1a_70=myGLMfit(btrain3,btest3)
+e1a_80=myGLMfit(btrain4,btest4)
+e1a_90=myGLMfit(btrain5,btest5)
+
+# Create a list of your m2b_* objects
+e1a_list <- list(e1a_50, e1a_60, e1a_70, e1a_80, e1a_90)
+
+# Create a list of the models
+e1a_modlist <- lapply(e1a_list, function(x) x$mod)
+
+# Extract the confusion_matrix from each object
+cme1a_list <- lapply(e1a_list, function(x) x$confusion_matrix)
+
+# Use do.call to pass the confusion matrices as arguments to the mymetrics function
+mymate1a <- do.call(mymetrics, cme1a_list)
+
+# And for the coefficients
+myCoefmate1a=do.call(mycoefs, e1a_list)
+
+#And for the coefficient tables
+e1a_coef_list<- lapply(seq_along(e1a_modlist), function(i) {
+  glm_summary(e1a_modlist[[i]])
+})
+
+names(e1a_coef_list) <- c("50%", "60%", "70%", "80%", "90%")
+
+temp=cbind(mymate1a[, c(11, 5,6,7, 2,4, 12,13,14)],myCoefmate1a)
+temp=as.data.frame(t(temp))
+
+
+
+```
+
+### Two-Lag Output
+
+```{r}
+
+# Print Accuracy metrics & Coefficients
+myprint(round(temp,3))
+
+# Define the labels for each plot
+labels <- c("2-lag 50%", "2-lag 60%", "2-lag 70%", "2-lag 80%", "2-lag 90%")
+
+
+# Apply the confusion_matrix_to_df and plot_confusion_matrix functions in sequence
+plot_list <- lapply(seq_along(e1a_list), function(i) {
+  df <- confusion_matrix_to_df(cme1a_list[[i]])
+  plot_confusion_matrix(df, labels[i])
+})
+
+# Assign each plot to a specific variable if needed
+e1aplot1 <- plot_list[[1]]
+e1aplot2 <- plot_list[[2]]
+e1aplot3 <- plot_list[[3]]
+e1aplot4 <- plot_list[[4]]
+e1aplot5 <- plot_list[[5]]
+
+
+# Arrange the plots side by side
+grid.arrange(e1aplot1, e1aplot2, e1aplot3, e1aplot4, e1aplot5, ncol = 3)
+
+
+# Print Coefficient Tables
+
+myprint(e1a_coef_list)
+
+```
+# Combined Metrics
+
+```{r}
+
+myprep=function(mod){
+  mod=round(mod,3)
+  rownames(mod)=c("M1a","M1b","M2a","M2b","M3a","M3b", "M4a","M4b", "M4c","M4d")
+  
+highlight_min_max<- function(x) {
+  max_value <- max(x, na.rm = TRUE)
+  second_max_value <- max(x[x < max_value], na.rm = TRUE)
+  min_value <- min(x, na.rm = TRUE)
+  formattable::formatter("span",
+                         style = x ~ ifelse(is.na(x) | is.nan(x), 
+                                            style(background = "darkred", color = "white", font.weight = "bold"),
+                                            ifelse(x == max_value, 
+                                                   style(background = "darkgreen", color = "white", font.weight = "bold"),
+                                                   ifelse(x == second_max_value, 
+                                                          style(background = "lightgreen", color = "black", font.weight = "bold"), # Slightly lighter dark green
+                                                          ifelse(x == min_value, 
+                                                                 style(background = "darkred", color = "white", font.weight = "bold"),
+                                                                 NA))))) (x)
+}
+    
+  mod=mod%>%mutate(across(everything(), highlight_min_max))
+  formattable(mod)
+  
+
+}
+metrics=rbind(
+mymat1a,
+mymat1b,
+mymat2a,
+mymat2b,
+mymat3a,
+mymat3b,
+mymat4a,
+mymat4b,
+mymat4c,
+mymat4d)
+
+
+
+
+fifty=as.data.frame(metrics[seq(1,50,by=5),c(11, 5,6,7, 2,4, 12,13)])
+sixty=as.data.frame(metrics[seq(2,50,by=5),c(11, 5,6,7, 2,4, 12,13)])
+seventy=as.data.frame(metrics[seq(3,50,by=5),c(11, 5,6,7, 2,4, 12,13)])
+eighty=as.data.frame(metrics[seq(4,50,by=5),c(11, 5,6,7, 2,4, 12,13)])
+ninety=as.data.frame(metrics[seq(5,50,by=5),c(11, 5,6,7, 2,4, 12,13)])
+              
+              
+# Apply the custom function to each column
+myprep(fifty)
+myprep(sixty)
+myprep(seventy)
+myprep(eighty)
+myprep(ninety)
+
+
+
+```
+
+
+# Combined CM Plots
+
+#```{r fig.width=12, fig.height=18}
+
+grid.arrange(
+  M1aplot1, M1aplot2, M1aplot3, M1aplot4, M1aplot5,
+  M1bplot1, M1bplot2, M1bplot3, M1bplot4, M1bplot5,
+  M2aplot1, M2aplot2, M2aplot3, M2aplot4, M2aplot5,
+  M2bplot1, M2bplot2, M2bplot3, M2bplot4, M2bplot5,
+  M3aplot1, M3aplot2, M3aplot3, M3aplot4, M3aplot5,
+  M3bplot1, M3bplot2, M3bplot3, M3bplot4, M3bplot5,
+  M4aplot1, M4aplot2, M4aplot3, M4aplot4, M4aplot5,
+  M4bplot1, M4bplot2, M4bplot3, M4bplot4, M4bplot5,
+  M4cplot1, M4cplot2, M4cplot3, M4cplot4, M4cplot5,
+  M4dplot1, M4dplot2, M4dplot3, M4dplot4, M4dplot5,
+             ncol = 5)
+
+#```
+
+
+# Breakfast Calcuations (Back of Napkin Analysis)
+
+```{r}
+
+initial=bankrupt$initial= 3.224- .0878*bankrupt$AdjPxDays.y.2.- 0.36*bankrupt$AR_by_OpIncome.y.1.- 
+  0.2146*bankrupt$AR_by_OpIncome.y.2.- 4.164*bankrupt$BedUtil.y.2.- 0.0622*bankrupt$D_LiabFundBalRatio+ 0.221*bankrupt$D_OhlsonX2
+- 0.006*bankrupt$DaysCashOnHand- 3.7248*bankrupt$HC4_5.y.1.+ 2.4304*bankrupt$LaborCompRatio.y.1.-4.15*bankrupt$Govt
+
+bankrupt$BRKFSST = exp(initial)/(1+exp(initial))
+
+for (i in seq(0.4, .6, 0.05)) {
+  i <- as.numeric(i)
+  bankrupt$temp <- ifelse(bankrupt$BRKFSST > i, 1, 0)
+  
+  # Ensure both variables are factors with the same levels
+  bankrupt$Bankrupt <- as.factor(bankrupt$Bankrupt)
+  bankrupt$temp <- factor(bankrupt$temp, levels = levels(bankrupt$Bankrupt))
+  
+  # Create the confusion matrix
+  cm <- table(bankrupt$Bankrupt, bankrupt$temp)
+  
+  # Calculate and print the accuracy
+  accuracy <- sum(diag(cm)) / sum(cm)
+  precision=round(cm[2,2]/sum(cm[,2]),3)
+  recall=round(cm[2,2]/sum(cm[2,]),3)
+  print(paste("Threshold:", i, "Accuracy:", accuracy, "Precision", precision, "Recall", recall))
+  
+  # Print the diagonal of the confusion matrix
+  print(cm)
+}
+
+quantile(initial, seq(.05,.95,.05))
+
+table(bankrupt$Bankrupt, round(bankrupt$initial,0))
+
+
+```
+
+
+# Citations
+
+```{r}
+
+suppressWarnings({
+  temp=library()$results[,1]
+lapply(temp, citation)})
+
+```
+
+
