@@ -23,7 +23,8 @@ This study extends the published BRKFSST model to geographic surveillance and op
 
 ### Replication notebook
 
-[**HSR_Replication.ipynb**](https://github.com/dustoff06/Hospital-Bankruptcy/blob/code/HSR_Replication.ipynb)
+[**HSR_Replication.ipynb**]([https://github.com/dustoff06/Hospital-Bankruptcy/blob/code/HSR_Replication.ipynb](https://github.com/dustoff06/Hospital-Bankruptcy/blob/code/HSR_Replication_v6.ipynb))
+[**HSR_Replication.ipynb**]()
 
 The unified Python notebook is the intended canonical replication artifact for the companion study. The notebook is already present on the `code` branch; the final manuscript-aligned v6 notebook and its complete input bundle are being prepared for release.
 
