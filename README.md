@@ -104,6 +104,7 @@ The notebook records analytical provenance and generates tables and figures prog
 | [main](https://github.com/dustoff06/Hospital-Bankruptcy/tree/main) | Project overview and replication instructions |
 | [code](https://github.com/dustoff06/Hospital-Bankruptcy/tree/code) | Original BRKFSST R Markdown and companion HSR Python notebook |
 | [data](https://github.com/dustoff06/Hospital-Bankruptcy/tree/data) | Original model-development datasets |
+| [data](https://github.com/dustoff06/Hospital-Bankruptcy/tree/HSR)  | Current paper datasets |
 | [paper](https://github.com/dustoff06/Hospital-Bankruptcy/tree/paper) | Archived manuscript materials |
 
 ## Citation and data use
